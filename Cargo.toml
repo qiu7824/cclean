@@ -1,6 +1,6 @@
 [package]
 name = "cdrive_cleaner"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 [build-dependencies]
@@ -8,6 +8,7 @@ embed-resource = "3"
 
 [dependencies]
 blake3 = "1"
+md5 = "0.7"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 windows-sys = { version = "0.59", features = [

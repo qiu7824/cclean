@@ -2,7 +2,7 @@ use std::env;
 use std::fs;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 use std::ptr;
 
 use windows_sys::Win32::Foundation::GlobalFree;
@@ -120,6 +120,133 @@ pub unsafe fn copy_text(text: &str) -> Result<(), String> {
 
     CloseClipboard();
     Ok(())
+}
+
+pub unsafe fn choose_folder(initial: Option<&str>, title: &str) -> Result<Option<String>, String> {
+    let initial_script = initial
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| {
+            format!(
+                "if (Test-Path -LiteralPath '{value}') {{ $dialog.SelectedPath = '{value}' }}; ",
+                value = escape_ps_path(value)
+            )
+        })
+        .unwrap_or_default();
+    let script = format!(
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+         Add-Type -AssemblyName System.Windows.Forms; \
+         $dialog = New-Object System.Windows.Forms.FolderBrowserDialog; \
+         $dialog.Description = '{title}'; \
+         $dialog.UseDescriptionForTitle = $true; \
+         {initial_script}\
+         if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ \
+             Write-Output $dialog.SelectedPath \
+         }}",
+        title = escape_ps_path(title),
+        initial_script = initial_script,
+    );
+    let output = hidden_command("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-STA",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &script,
+        ])
+        .output()
+        .map_err(|err| err.to_string())?;
+    if !output.status.success() {
+        return Err(command_error(&output, "打开目录选择器失败。"));
+    }
+    let selected = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if selected.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(selected))
+    }
+}
+
+pub fn resolve_existing_path(candidates: &[&str]) -> Option<String> {
+    let mut roots = Vec::new();
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            roots.push(dir.to_path_buf());
+        }
+    }
+    if let Ok(cwd) = env::current_dir() {
+        roots.push(cwd);
+    }
+    for root in roots {
+        for candidate in candidates {
+            let path = root.join(candidate);
+            if path.exists() {
+                if let Some(text) = path.to_str() {
+                    return Some(text.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+pub unsafe fn disable_hibernation() -> Result<String, String> {
+    let output = hidden_command("powercfg.exe")
+        .args(["/hibernate", "off"])
+        .output()
+        .map_err(|err| err.to_string())?;
+    if output.status.success() {
+        Ok("已关闭休眠，hiberfil.sys 会被移除。".to_string())
+    } else {
+        Err(command_error(&output, "关闭休眠失败，可能需要管理员权限。"))
+    }
+}
+
+pub unsafe fn move_pagefile_to_preferred_drive() -> Result<String, String> {
+    let Some(target_root) = preferred_data_drive() else {
+        return Err("没有找到可用的非系统盘，无法迁移虚拟内存。".to_string());
+    };
+    let target = target_root.join("pagefile.sys");
+    let target_text = target
+        .to_str()
+        .ok_or_else(|| "虚拟内存目标路径编码失败。".to_string())?;
+    let script = format!(
+        "$target = '{target}'; \
+         $computer = Get-CimInstance -ClassName Win32_ComputerSystem; \
+         if ($computer.AutomaticManagedPagefile) {{ \
+             Set-CimInstance -InputObject $computer -Property @{{ AutomaticManagedPagefile = $false }} | Out-Null; \
+         }}; \
+         Get-CimInstance -ClassName Win32_PageFileSetting | Where-Object {{ $_.Name -ieq 'C:\\pagefile.sys' }} | ForEach-Object {{ Remove-CimInstance -InputObject $_ -ErrorAction SilentlyContinue }}; \
+         $existing = Get-CimInstance -ClassName Win32_PageFileSetting | Where-Object {{ $_.Name -ieq $target }}; \
+         if ($null -eq $existing) {{ \
+             New-CimInstance -ClassName Win32_PageFileSetting -Property @{{ Name = $target; InitialSize = 0; MaximumSize = 0 }} | Out-Null; \
+         }} else {{ \
+             Set-CimInstance -InputObject $existing -Property @{{ InitialSize = 0; MaximumSize = 0 }} | Out-Null; \
+         }}; \
+         Write-Output $target",
+        target = escape_ps_path(target_text),
+    );
+    let output = hidden_command("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &script,
+        ])
+        .output()
+        .map_err(|err| err.to_string())?;
+    if output.status.success() {
+        Ok(format!(
+            "已把虚拟内存配置迁移到 {}，重启后生效。",
+            target.display()
+        ))
+    } else {
+        Err(command_error(
+            &output,
+            "迁移虚拟内存失败，可能需要管理员权限或系统策略阻止。",
+        ))
+    }
 }
 
 pub unsafe fn prepare_desktop_migration() -> Result<String, String> {
@@ -261,6 +388,18 @@ fn move_path_via_powershell(source: &Path, destination: &Path) -> Result<(), Str
     } else {
         Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
     }
+}
+
+fn command_error(output: &Output, fallback: &str) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if !stderr.is_empty() {
+        return stderr;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !stdout.is_empty() {
+        return stdout;
+    }
+    fallback.to_string()
 }
 
 fn should_skip_desktop_entry(name: &str) -> bool {

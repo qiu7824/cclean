@@ -35,16 +35,16 @@ pub struct Theme {
 impl Default for Theme {
     fn default() -> Self {
         Self {
-            bg: rgb(243, 243, 243),
-            sidebar: rgb(249, 249, 249),
+            bg: rgb(242, 243, 245),
+            sidebar: rgb(247, 248, 250),
             surface: rgb(255, 255, 255),
-            surface_alt: rgb(246, 246, 246),
-            border: rgb(229, 229, 229),
-            text: rgb(24, 24, 24),
-            text_muted: rgb(96, 96, 96),
-            accent: rgb(0, 95, 184),
-            accent_soft: rgb(230, 240, 255),
-            selection: rgb(235, 243, 255),
+            surface_alt: rgb(249, 250, 252),
+            border: rgb(224, 228, 233),
+            text: rgb(28, 28, 30),
+            text_muted: rgb(99, 103, 110),
+            accent: rgb(55, 138, 221),
+            accent_soft: rgb(230, 241, 251),
+            selection: rgb(238, 246, 255),
         }
     }
 }

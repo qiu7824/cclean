@@ -20,8 +20,11 @@ const ROAMING_RESIDUE_DIR_THRESHOLD: u64 = 64 * 1024 * 1024;
 const NESTED_RESIDUE_DIR_THRESHOLD: u64 = 48 * 1024 * 1024;
 const INSTALLER_RESIDUE_FILE_THRESHOLD: u64 = 4 * 1024 * 1024;
 const INSTALLER_RESIDUE_MAX_RESULTS: usize = 60;
-const DUPLICATE_MIN_SIZE: u64 = 16 * 1024 * 1024;
+const DUPLICATE_MIN_SIZE: u64 = 32 * 1024 * 1024;
 const DUPLICATE_MAX_GROUPS: usize = 60;
+const DUPLICATE_VERIFY_GROUP_LIMIT: usize = 180;
+const WECHAT_DUPLICATE_MIN_SIZE: u64 = 256 * 1024;
+const WECHAT_DUPLICATE_MAX_GROUPS: usize = 40;
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 const ANALYSIS_CHILD_LIMIT: usize = 4;
 
@@ -43,7 +46,7 @@ impl RiskLevel {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ItemKind {
     SystemBucket,
     LargeFile,
@@ -104,26 +107,32 @@ pub struct Snapshot {
     pub app_items: Vec<Item>,
     pub large_items: Vec<Item>,
     pub duplicate_items: Vec<Item>,
+    pub wechat_items: Vec<Item>,
     pub residue_items: Vec<Item>,
     pub system_total: u64,
     pub app_total: u64,
     pub large_total: u64,
     pub duplicate_total: u64,
+    pub wechat_total: u64,
     pub residue_total: u64,
     pub hotspot_count: usize,
     pub app_item_count: usize,
     pub registry_issue_count: usize,
     pub duplicate_group_count: usize,
+    pub wechat_group_count: usize,
     pub system_safe_count: usize,
     pub large_file_count: usize,
     pub large_file_count_1g: usize,
     pub large_ext_summary: Vec<SummaryEntry>,
     pub large_dir_summary: Vec<SummaryEntry>,
+    pub wechat_storage_paths: Vec<String>,
+    pub wechat_scanned: bool,
 }
 
 struct LargeScanRoot {
     label: &'static str,
     path: PathBuf,
+    max_depth: usize,
 }
 
 struct LargeScanResult {
@@ -135,6 +144,11 @@ struct LargeScanResult {
     dir_summary: Vec<SummaryEntry>,
 }
 
+pub struct WechatDuplicateResult {
+    pub items: Vec<Item>,
+    pub roots: Vec<String>,
+}
+
 #[derive(Default)]
 struct SummaryCounter {
     size_bytes: u64,
@@ -144,7 +158,6 @@ struct SummaryCounter {
 #[derive(Default)]
 struct LargeContext {
     files: Vec<Item>,
-    directories: Vec<Item>,
     seen: HashSet<String>,
     ext_totals: HashMap<String, SummaryCounter>,
     large_file_count: usize,
@@ -170,10 +183,9 @@ where
     emit_progress(&mut progress, 75, "整理应用专项...");
     let app_items = scan_app_items();
 
-    emit_progress(&mut progress, 76, "分析重复文件...");
-    let duplicate_items = scan_duplicate_items(&mut progress);
+    let duplicate_items: Vec<Item> = Vec::new();
 
-    emit_progress(&mut progress, 84, "扫描卸载残留...");
+    emit_progress(&mut progress, 76, "扫描卸载残留...");
     let residue_items = scan_residue_items(&mut progress);
 
     emit_progress(&mut progress, 100, "扫描完成");
@@ -183,6 +195,7 @@ where
         app_total: app_items.iter().map(|item| item.size_bytes).sum(),
         large_total: large.total_bytes,
         duplicate_total: duplicate_items.iter().map(|item| item.size_bytes).sum(),
+        wechat_total: 0,
         residue_total: residue_items
             .iter()
             .filter(|item| matches!(item.kind, ItemKind::ResidueDirectory | ItemKind::ResidueFile))
@@ -199,6 +212,7 @@ where
             .filter(|item| matches!(item.kind, ItemKind::RegistryIssue))
             .count(),
         duplicate_group_count: duplicate_items.len(),
+        wechat_group_count: 0,
         system_safe_count: system_items.iter().filter(|item| item.can_clean).count(),
         large_file_count: large.large_file_count,
         large_file_count_1g: large.large_file_count_1g,
@@ -208,7 +222,55 @@ where
         app_items,
         large_items: large.items,
         duplicate_items,
+        wechat_items: Vec::new(),
         residue_items,
+        wechat_storage_paths: Vec::new(),
+        wechat_scanned: false,
+    })
+}
+
+pub fn scan_duplicates_with_progress<F>(mut progress: F) -> Result<Vec<Item>, String>
+where
+    F: FnMut(u8, String),
+{
+    emit_progress(&mut progress, 2, "准备扫描重复文件...");
+    let items = scan_duplicate_items(&mut progress);
+    emit_progress(&mut progress, 100, "重复文件扫描完成");
+    Ok(items)
+}
+
+#[allow(dead_code)]
+pub fn scan_wechat_duplicates_with_progress<F>(progress: F) -> Result<WechatDuplicateResult, String>
+where
+    F: FnMut(u8, String),
+{
+    scan_wechat_duplicates_at_roots_with_progress(wechat_storage_roots(), progress)
+}
+
+pub fn scan_wechat_duplicates_at_roots_with_progress<F>(
+    roots: Vec<PathBuf>,
+    mut progress: F,
+) -> Result<WechatDuplicateResult, String>
+where
+    F: FnMut(u8, String),
+{
+    emit_progress(&mut progress, 2, "准备扫描微信存储...");
+    if roots.is_empty() {
+        emit_progress(&mut progress, 100, "请先手动选择微信存储目录");
+        return Ok(WechatDuplicateResult {
+            items: Vec::new(),
+            roots: Vec::new(),
+        });
+    }
+    emit_progress(&mut progress, 10, "识别微信存储目录...");
+    let items = scan_wechat_duplicate_items(&mut progress, &roots);
+    emit_progress(&mut progress, 100, "微信专清扫描完成");
+    Ok(WechatDuplicateResult {
+        items,
+        roots: roots
+            .into_iter()
+            .map(|path| path.display().to_string())
+            .collect(),
     })
 }
 
@@ -351,30 +413,44 @@ fn scan_system_items() -> Vec<Item> {
             can_open: true,
             can_clean: false,
             clean_target: CleanTarget::None,
-            action_hint: "如果不用休眠，可关闭后释放空间".to_string(),
+            action_hint: "可直接用右侧按钮关闭休眠并释放空间".to_string(),
             manual_steps: "设置教程:\n1. 开始菜单搜索 cmd。\n2. 右键“命令提示符”，选择“以管理员身份运行”。\n3. 输入 powercfg -h off 并回车。\n4. 如需恢复休眠，执行 powercfg -h on。".to_string(),
             analysis_lines: analyze_file_path(&hiberfil, size),
         });
     }
 
     let pagefile = PathBuf::from(r"C:\pagefile.sys");
-    if pagefile.exists() {
-        let size = file_size(&pagefile);
-        items.push(Item {
-            title: "虚拟内存 pagefile.sys".to_string(),
-            subtitle: "可迁移到其他盘，不建议直接关闭".to_string(),
-            target: pagefile.display().to_string(),
-            size_bytes: size,
-            kind: ItemKind::SystemBucket,
-            risk: RiskLevel::Medium,
-            can_open: true,
-            can_clean: false,
-            clean_target: CleanTarget::None,
-            action_hint: "优先迁移到其他盘，不建议直接删除".to_string(),
-            manual_steps: "设置教程:\n1. 右键“此电脑” > 属性 > 高级系统设置。\n2. 在“高级”页签进入 性能 > 设置 > 高级。\n3. 打开“虚拟内存”更改。\n4. 取消“自动管理所有驱动器分页文件大小”。\n5. 选中 C 盘设为“无分页文件”，再到 D 盘或其他盘设置“自定义大小”。\n6. 点击设置并重启电脑生效。".to_string(),
-            analysis_lines: analyze_file_path(&pagefile, size),
-        });
+    let pagefile_exists = pagefile.exists();
+    let size = if pagefile_exists { file_size(&pagefile) } else { 0 };
+    let mut analysis = if pagefile_exists {
+        analyze_file_path(&pagefile, size)
+    } else {
+        vec![
+            "当前 C 盘未检测到 pagefile.sys，可能已迁移或由系统其他位置托管".to_string(),
+            "可继续通过右侧按钮直接打开或迁移虚拟内存设置".to_string(),
+        ]
+    };
+    if !pagefile_exists {
+        analysis.push("迁移后通常需要重启电脑才会完全生效".to_string());
     }
+    items.push(Item {
+        title: "虚拟内存设置".to_string(),
+        subtitle: if pagefile_exists {
+            "可迁移到其他盘，不建议直接关闭".to_string()
+        } else {
+            "可直接打开并迁移虚拟内存".to_string()
+        },
+        target: pagefile.display().to_string(),
+        size_bytes: size,
+        kind: ItemKind::SystemBucket,
+        risk: RiskLevel::Medium,
+        can_open: pagefile_exists,
+        can_clean: false,
+        clean_target: CleanTarget::None,
+        action_hint: "可直接用右侧按钮迁移到其他盘，重启后生效".to_string(),
+        manual_steps: "设置教程:\n1. 右键“此电脑” > 属性 > 高级系统设置。\n2. 在“高级”页签进入 性能 > 设置 > 高级。\n3. 打开“虚拟内存”更改。\n4. 取消“自动管理所有驱动器分页文件大小”。\n5. 选中 C 盘设为“无分页文件”，再到 D 盘或其他盘设置“系统管理的大小”或“自定义大小”。\n6. 点击设置并重启电脑生效。".to_string(),
+        analysis_lines: analysis,
+    });
 
     let windows_old = PathBuf::from(r"C:\Windows.old");
     if windows_old.exists() {
@@ -473,21 +549,24 @@ where
     let roots = large_scan_roots();
     let mut ctx = LargeContext::default();
     let mut root_totals = HashMap::<String, u64>::new();
+    let mut directory_items = Vec::new();
     let root_count = roots.len().max(1);
 
     for (index, root) in roots.iter().enumerate() {
         let stage = 30 + (index as u8 * 42 / root_count as u8);
         emit_progress(progress, stage, format!("分析大文件: {}", root.label));
-        let total = scan_large_tree(&root.path, 0, 3, &mut ctx);
+        let (total, mut root_dirs) = scan_large_root(root, &mut ctx);
         root_totals.insert(root.label.to_string(), total);
+        directory_items.append(&mut root_dirs);
     }
 
     emit_progress(progress, 74, "分析热点目录...");
     let mut items = detect_hotspots();
-    items.extend(ctx.directories);
+    items.extend(directory_items);
     items.extend(ctx.files);
     items.sort_by(|left, right| right.size_bytes.cmp(&left.size_bytes));
     items.truncate(100);
+    let dir_summary = large_directory_summary(&items, &root_totals);
 
     LargeScanResult {
         items,
@@ -495,14 +574,37 @@ where
         large_file_count: ctx.large_file_count,
         large_file_count_1g: ctx.large_file_count_1g,
         ext_summary: map_to_summary_entries(ctx.ext_totals, 5),
-        dir_summary: root_totals_to_summary_entries(root_totals, 5),
+        dir_summary,
     }
+}
+
+fn scan_large_root(root: &LargeScanRoot, ctx: &mut LargeContext) -> (u64, Vec<Item>) {
+    let Ok(entries) = fs::read_dir(&root.path) else {
+        return (0, Vec::new());
+    };
+
+    let mut total = 0u64;
+    let mut directories = Vec::new();
+    for entry in entries.flatten() {
+        let child = entry.path();
+        let child_total = scan_large_tree(&child, 1, root.max_depth, ctx);
+        total = total.saturating_add(child_total);
+        if child_total < LARGE_DIR_THRESHOLD || !child.is_dir() {
+            continue;
+        }
+        directories.push(build_large_directory_item(&child, child_total));
+    }
+
+    directories.sort_by(|left, right| right.size_bytes.cmp(&left.size_bytes));
+    directories.truncate(24);
+    (total, directories)
 }
 
 fn scan_duplicate_items<F>(progress: &mut F) -> Vec<Item>
 where
     F: FnMut(u8, String),
 {
+    let wechat_roots = wechat_storage_roots();
     let roots = duplicate_scan_roots();
     let mut buckets = HashMap::<u64, Vec<PathBuf>>::new();
     let root_count = roots.len().max(1);
@@ -510,7 +612,13 @@ where
     for (index, root) in roots.iter().enumerate() {
         let stage = 76 + (index as u8 * 3 / root_count as u8);
         emit_progress(progress, stage, format!("收集重复文件候选: {}", root.label));
-        collect_duplicate_candidates(&root.path, &mut buckets);
+        collect_duplicate_candidates_filtered(
+            &root.path,
+            &mut buckets,
+            DUPLICATE_MIN_SIZE,
+            false,
+            &wechat_roots,
+        );
     }
 
     let mut size_groups = buckets
@@ -518,6 +626,7 @@ where
         .filter(|(_, paths)| paths.len() >= 2)
         .collect::<Vec<_>>();
     size_groups.sort_by(|left, right| right.0.cmp(&left.0));
+    size_groups.truncate(DUPLICATE_VERIFY_GROUP_LIMIT);
 
     let group_count = size_groups.len().max(1);
     let mut verified = HashMap::<(u64, String), Vec<PathBuf>>::new();
@@ -586,6 +695,97 @@ where
     items
 }
 
+fn scan_wechat_duplicate_items<F>(progress: &mut F, roots: &[PathBuf]) -> Vec<Item>
+where
+    F: FnMut(u8, String),
+{
+    if roots.is_empty() {
+        return Vec::new();
+    }
+
+    let mut buckets = HashMap::<u64, Vec<PathBuf>>::new();
+    let root_count = roots.len().max(1);
+    for (index, root) in roots.iter().enumerate() {
+        let stage = 80 + (index as u8 * 2 / root_count as u8);
+        emit_progress(progress, stage, format!("收集微信重复候选: {}", root.display()));
+        collect_duplicate_candidates_filtered(root, &mut buckets, WECHAT_DUPLICATE_MIN_SIZE, true, &[]);
+    }
+
+    let mut size_groups = buckets
+        .into_iter()
+        .filter(|(_, paths)| paths.len() >= 2)
+        .collect::<Vec<_>>();
+    size_groups.sort_by(|left, right| right.0.cmp(&left.0));
+    size_groups.truncate(WECHAT_DUPLICATE_MAX_GROUPS * 4);
+
+    let group_count = size_groups.len().max(1);
+    let mut verified = HashMap::<(u64, String), Vec<PathBuf>>::new();
+    for (index, (size, paths)) in size_groups.into_iter().enumerate() {
+        let stage = 82 + (index as u8 * 2 / group_count as u8);
+        emit_progress(progress, stage, format!("微信 MD5 校验: {}/{}", index + 1, group_count));
+        for path in paths {
+            if let Some(hash) = hash_file_md5(&path) {
+                verified.entry((size, hash)).or_default().push(path);
+            }
+        }
+    }
+
+    let mut items = Vec::new();
+    for ((single_size, _), mut paths) in verified {
+        if paths.len() < 2 {
+            continue;
+        }
+        paths.sort();
+        let keep_idx = choose_duplicate_keep_index(&paths);
+        let keep_path = paths.remove(keep_idx);
+        let remove_paths = paths.iter().map(|path| path.display().to_string()).collect::<Vec<_>>();
+        let reclaimable = single_size.saturating_mul(remove_paths.len() as u64);
+        let category = wechat_file_category(&keep_path);
+        let root_label = roots
+            .iter()
+            .find(|root| keep_path.starts_with(root))
+            .map(|root| root.display().to_string())
+            .unwrap_or_else(|| "微信存储目录".to_string());
+
+        let mut analysis = vec![
+            format!("命中目录: {root_label}"),
+            format!("文件类型: {category}"),
+            format!("单文件大小: {}", format_bytes(single_size)),
+            format!("重复副本: {} 个", remove_paths.len() + 1),
+            format!("可释放空间: {}", format_bytes(reclaimable)),
+            format!("保留建议: {}", keep_path.display()),
+            "校验方式: MD5 内容比对".to_string(),
+        ];
+        for path in paths.iter().take(4) {
+            analysis.push(format!("副本: {}", path.display()));
+        }
+
+        let keep_name = keep_path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or("微信重复文件")
+            .to_string();
+        items.push(Item {
+            title: format!("微信重复{category}: {keep_name}"),
+            subtitle: format!("{} 个微信重复文件，已按 MD5 校验", remove_paths.len() + 1),
+            target: keep_path.display().to_string(),
+            size_bytes: reclaimable,
+            kind: ItemKind::DuplicateGroup,
+            risk: RiskLevel::Medium,
+            can_open: true,
+            can_clean: !remove_paths.is_empty(),
+            clean_target: CleanTarget::RecycleSet(remove_paths),
+            action_hint: "可一键保留最近文件，其余微信重复副本移入回收站".to_string(),
+            manual_steps: "处理步骤:\n1. 该结果只扫描微信目录下的图片、视频和常见文件。\n2. 已使用 MD5 做内容校验，避免只按文件名误判。\n3. 清理前仍建议先打开所在目录，确认不是不同账号或不同会话需要保留的副本。\n4. 确认后可直接一键移入回收站。".to_string(),
+            analysis_lines: analysis,
+        });
+    }
+
+    items.sort_by(|left, right| right.size_bytes.cmp(&left.size_bytes));
+    items.truncate(WECHAT_DUPLICATE_MAX_GROUPS);
+    items
+}
+
 fn scan_large_tree(path: &Path, depth: usize, max_depth: usize, ctx: &mut LargeContext) -> u64 {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return 0;
@@ -629,6 +829,10 @@ fn scan_large_tree(path: &Path, depth: usize, max_depth: usize, ctx: &mut LargeC
         return len;
     }
 
+    if depth > max_depth {
+        return dir_size_limited(path, 2);
+    }
+
     let Ok(entries) = fs::read_dir(path) else {
         return 0;
     };
@@ -637,31 +841,30 @@ fn scan_large_tree(path: &Path, depth: usize, max_depth: usize, ctx: &mut LargeC
         total = total.saturating_add(scan_large_tree(&entry.path(), depth + 1, max_depth, ctx));
     }
 
-    if depth <= max_depth && total >= LARGE_DIR_THRESHOLD {
-        let key = path.display().to_string();
-        if ctx.seen.insert(format!("dir:{key}")) {
-            let title = path
-                .file_name()
-                .and_then(|value| value.to_str())
-                .unwrap_or(key.as_str())
-                .to_string();
-            ctx.directories.push(Item {
-                title,
-                subtitle: "大目录聚合".to_string(),
-                target: key,
-                size_bytes: total,
-                kind: ItemKind::LargeDirectory,
-                risk: RiskLevel::Medium,
-                can_open: true,
-                can_clean: false,
-                clean_target: CleanTarget::None,
-                action_hint: "建议先打开目录，按子项确认后再删除".to_string(),
-                manual_steps: "目录类结果第一版默认不自动删除，请先检查内部的大文件或子目录。".to_string(),
-                analysis_lines: analyze_directory_path(path),
-            });
-        }
-    }
     total
+}
+
+fn build_large_directory_item(path: &Path, total: u64) -> Item {
+    let key = path.display().to_string();
+    let title = path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or(key.as_str())
+        .to_string();
+    Item {
+        title,
+        subtitle: "上级目录聚合".to_string(),
+        target: key,
+        size_bytes: total,
+        kind: ItemKind::LargeDirectory,
+        risk: RiskLevel::Medium,
+        can_open: true,
+        can_clean: false,
+        clean_target: CleanTarget::None,
+        action_hint: "建议先打开这个上级目录，再按子项清理".to_string(),
+        manual_steps: "处理步骤:\n1. 先打开该目录确认最占空间的子目录或大文件。\n2. 目录结果已按上级目录聚合，不再重复列出同一条链路上的上下级目录。\n3. 对确认无用的子项再执行删除或迁移。".to_string(),
+        analysis_lines: analyze_directory_path(path),
+    }
 }
 
 struct HotspotRule {
@@ -833,7 +1036,96 @@ fn detect_hotspots() -> Vec<Item> {
 }
 
 fn scan_app_items() -> Vec<Item> {
-    build_hotspot_items(true)
+    let mut items = build_hotspot_items(true)
+        .into_iter()
+        .filter(|item| !matches!(item.title.as_str(), "微信文件目录" | "微信文件目录（新版）"))
+        .collect::<Vec<_>>();
+    items.push(Item {
+        title: "微信存储位置".to_string(),
+        subtitle: "按微信当前账号手动设置的目录为准".to_string(),
+        target: "微信 > 设置 > 账号与存储".to_string(),
+        size_bytes: 0,
+        kind: ItemKind::Hotspot,
+        risk: RiskLevel::Low,
+        can_open: false,
+        can_clean: false,
+        clean_target: CleanTarget::None,
+        action_hint: "先在微信里确认“存储位置”，再去微信专清页扫描".to_string(),
+        manual_steps: "设置教程:\n1. 打开微信电脑版。\n2. 进入 设置 > 账号与存储。\n3. 查看“存储位置”，这才是当前账号真实使用的目录。\n4. 如有需要，点击“更改”把存储位置迁到非 C 盘。\n5. 在“存储空间”里点“管理”先做微信内置清理。\n6. 再回到本工具的“微信专清”页点击“扫描微信”。".to_string(),
+        analysis_lines: vec![
+            "不再把 Documents\\WeChat Files 或 xwechat_files 直接当成唯一真值".to_string(),
+            "程序优先按微信客户端里显示的“存储位置”来处理".to_string(),
+        ],
+    });
+    if let Some(path) = roaming_app_data().map(|root| root.join("Tencent").join("xwechat")) {
+        let size = path_size(&path);
+        if size > 0 {
+            items.push(Item {
+                title: "微信（新版）运行目录 xwechat".to_string(),
+                subtitle: "小程序、配置、运行缓存".to_string(),
+                target: path.display().to_string(),
+                size_bytes: size,
+                kind: ItemKind::Hotspot,
+                risk: RiskLevel::High,
+                can_open: true,
+                can_clean: false,
+                clean_target: CleanTarget::None,
+                action_hint: "不要直接删除整个目录，优先在微信内清理或只处理 Cache / Temp".to_string(),
+                manual_steps: "处理步骤:\n1. 不要手动删除整个 xwechat 目录。\n2. 先在微信里打开“设置 → 存储空间管理”清理缓存。\n3. 如需手动处理，只建议优先查看 Cache、Temp 等缓存子目录。\n4. 删除整个目录可能导致小程序异常、登录状态丢失或设置重置。".to_string(),
+                analysis_lines: vec![
+                    "识别软件: 微信（新版）".to_string(),
+                    "目录用途: 小程序、配置、运行缓存".to_string(),
+                    "空间占用: 通常几百 MB 到几 GB，主要来自小程序缓存".to_string(),
+                ],
+            });
+        }
+    }
+    if let Some(path) = user_profile().map(|root| root.join("Documents").join("xwechat_files")) {
+        let size = path_size(&path);
+        if size > 0 {
+            items.push(Item {
+                title: "微信主数据目录 xwechat_files".to_string(),
+                subtitle: "聊天记录、图片、文件、视频主数据".to_string(),
+                target: path.display().to_string(),
+                size_bytes: size,
+                kind: ItemKind::Hotspot,
+                risk: RiskLevel::High,
+                can_open: true,
+                can_clean: false,
+                clean_target: CleanTarget::None,
+                action_hint: "这是微信主数据目录，不要直接删除，优先在微信里调整存储位置".to_string(),
+                manual_steps: "处理步骤:\n1. 这是聊天记录、图片、文件、视频等主数据目录。\n2. 请先在微信“设置 → 账号与存储”里确认当前存储位置。\n3. 如需腾空间，优先点击“更改”迁移到非 C 盘，并在“存储空间”里做官方清理。\n4. 不建议手动直接删除整个目录。".to_string(),
+                analysis_lines: vec![
+                    "识别软件: 微信（新版）".to_string(),
+                    "目录用途: 聊天记录、图片、文件、视频主数据".to_string(),
+                ],
+            });
+        }
+    }
+    if let Some(path) = roaming_app_data().map(|root| root.join("Tencent").join("WeChat")) {
+        let size = path_size(&path);
+        if size > 0 {
+            items.push(Item {
+                title: "旧版微信目录 WeChat".to_string(),
+                subtitle: "旧版微信（3.9 及以下）的配置与缓存".to_string(),
+                target: path.display().to_string(),
+                size_bytes: size,
+                kind: ItemKind::Hotspot,
+                risk: RiskLevel::Medium,
+                can_open: true,
+                can_clean: false,
+                clean_target: CleanTarget::None,
+                action_hint: "如果当前已经迁移到新版 xwechat，可把它视为旧版残留候选".to_string(),
+                manual_steps: "处理步骤:\n1. 该目录通常属于旧版微信（3.9 及以下）的配置与缓存。\n2. 如果当前已经使用新版 xwechat，或旧版微信已卸载，可把它当成残留候选处理。\n3. 不确定时先打开目录复核，再去“残留清理”页统一处理。".to_string(),
+                analysis_lines: vec![
+                    "识别软件: 旧版微信 WeChat".to_string(),
+                    "目录用途: 旧版微信（3.9 及以下）的配置与缓存".to_string(),
+                ],
+            });
+        }
+    }
+    items.sort_by(|left, right| right.size_bytes.cmp(&left.size_bytes));
+    items
 }
 
 fn detect_wsl_hotspots() -> Vec<Item> {
@@ -1082,38 +1374,91 @@ fn collect_residue_candidate(
     }
 
     let guide = known_residue_guidance(&relative).or_else(|| known_residue_guidance(name));
+    let profile = residue_path_profile(path, &relative, installed_tokens);
+    let can_clean_directly = profile
+        .as_ref()
+        .map(|profile| profile.can_clean_directly)
+        .unwrap_or_else(|| {
+            guide.map(|rule| matches!(rule.mode, ResidueRuleMode::SafeIfUninstalled))
+                .unwrap_or(false)
+        });
     let mut analysis = analyze_directory_path(path);
     analysis.insert(0, format!("发现位置: {label}"));
     if depth > 0 {
         analysis.insert(1, format!("子目录候选: {relative}"));
     }
-    if let Some((rule_name, _, _)) = guide {
-        analysis.insert(2.min(analysis.len()), format!("命中规则: {rule_name}"));
+    if let Some(profile) = &profile {
+        for note in profile.analysis_notes.iter().rev() {
+            analysis.insert(2.min(analysis.len()), note.clone());
+        }
     }
-    analysis.push("仅作为候选目录，需要人工确认后处理".to_string());
+    if let Some(rule) = guide {
+        analysis.insert(2.min(analysis.len()), format!("维护表命中: {}", rule.name));
+        analysis.insert(
+            3.min(analysis.len()),
+            if can_clean_directly {
+                "维护结论: 软件已不在安装列表中，可直接清理".to_string()
+            } else {
+                "维护结论: 需要先人工确认".to_string()
+            },
+        );
+    }
+    analysis.push(if can_clean_directly {
+        "该目录命中通用维护表，且软件不在安装列表中，可直接移入回收站".to_string()
+    } else {
+        "仅作为候选目录，需要人工确认后处理".to_string()
+    });
 
     items.push(Item {
-        title: format!("残留目录候选: {relative}"),
-        subtitle: if depth == 0 {
-            "长期未更新且体积较大".to_string()
-        } else {
-            "Roaming/Local 下的旧子目录".to_string()
-        },
+        title: profile
+            .as_ref()
+            .map(|profile| profile.title.clone())
+            .unwrap_or_else(|| format!("残留目录候选: {relative}")),
+        subtitle: profile.as_ref().map(|profile| profile.subtitle.clone()).unwrap_or_else(|| {
+            if depth == 0 {
+                if can_clean_directly {
+                    "长期未更新，命中维护表，可直接清理".to_string()
+                } else {
+                    "长期未更新且体积较大".to_string()
+                }
+            } else {
+                if can_clean_directly {
+                    "Roaming/Local 下的旧子目录，可直接清理".to_string()
+                } else {
+                    "Roaming/Local 下的旧子目录".to_string()
+                }
+            }
+        }),
         target: key,
         size_bytes: size,
         kind: ItemKind::ResidueDirectory,
-        risk: RiskLevel::High,
+        risk: profile
+            .as_ref()
+            .map(|profile| profile.risk)
+            .unwrap_or(if can_clean_directly { RiskLevel::Medium } else { RiskLevel::High }),
         can_open: true,
-        can_clean: false,
-        clean_target: CleanTarget::None,
-        action_hint: guide
-            .map(|(_, hint, _)| hint)
-            .unwrap_or("建议先确认软件已卸载，再手动处理")
-            .to_string(),
-        manual_steps: guide
-            .map(|(_, _, steps)| steps)
-            .unwrap_or("这是候选目录，不一定可以直接删除。建议先查看目录内容，确认软件已卸载且没有用户数据后再处理。")
-            .to_string(),
+        can_clean: can_clean_directly,
+        clean_target: if can_clean_directly {
+            CleanTarget::RecyclePath(path.display().to_string())
+        } else {
+            CleanTarget::None
+        },
+        action_hint: profile
+            .as_ref()
+            .map(|profile| profile.hint.clone())
+            .unwrap_or_else(|| {
+                guide.map(|rule| rule.hint)
+                    .unwrap_or("建议先确认软件已卸载，再手动处理")
+                    .to_string()
+            }),
+        manual_steps: profile
+            .as_ref()
+            .map(|profile| profile.steps.clone())
+            .unwrap_or_else(|| {
+                guide.map(|rule| rule.steps)
+                    .unwrap_or("这是候选目录，不一定可以直接删除。建议先查看目录内容，确认软件已卸载且没有用户数据后再处理。")
+                    .to_string()
+            }),
         analysis_lines: analysis,
     });
 }
@@ -1199,7 +1544,7 @@ fn should_descend_installer_dir(root: &Path, path: &Path, depth: usize) -> bool 
     {
         return false;
     }
-    if depth < 2 {
+    if depth == 0 {
         return true;
     }
     contains_installer_keyword(&lower)
@@ -1277,24 +1622,30 @@ fn contains_installer_keyword(value: &str) -> bool {
 fn large_scan_roots() -> Vec<LargeScanRoot> {
     let mut roots = Vec::new();
     if let Some(home) = user_profile() {
-        for (label, name) in [
-            ("下载", "Downloads"),
-            ("桌面", "Desktop"),
-            ("文档", "Documents"),
-            ("视频", "Videos"),
-            ("AppData Local", "AppData\\Local"),
-            ("AppData Roaming", "AppData\\Roaming"),
+        for (label, name, max_depth) in [
+            ("下载", "Downloads", 8),
+            ("桌面", "Desktop", 6),
+            ("文档", "Documents", 8),
+            ("视频", "Videos", 8),
         ] {
             let path = home.join(name);
             if path.exists() {
-                roots.push(LargeScanRoot { label, path });
+                roots.push(LargeScanRoot {
+                    label,
+                    path,
+                    max_depth,
+                });
             }
         }
     }
     if let Ok(one_drive) = env::var("OneDrive") {
         let path = PathBuf::from(one_drive);
         if path.exists() {
-            roots.push(LargeScanRoot { label: "OneDrive", path });
+            roots.push(LargeScanRoot {
+                label: "OneDrive",
+                path,
+                max_depth: 8,
+            });
         }
     }
     roots
@@ -1307,12 +1658,15 @@ fn duplicate_scan_roots() -> Vec<LargeScanRoot> {
             ("下载", "Downloads"),
             ("桌面", "Desktop"),
             ("文档", "Documents"),
-            ("图片", "Pictures"),
             ("视频", "Videos"),
         ] {
             let path = home.join(name);
             if path.exists() {
-                roots.push(LargeScanRoot { label, path });
+                roots.push(LargeScanRoot {
+                    label,
+                    path,
+                    max_depth: 8,
+                });
             }
         }
     }
@@ -1322,10 +1676,15 @@ fn duplicate_scan_roots() -> Vec<LargeScanRoot> {
             roots.push(LargeScanRoot {
                 label: "OneDrive",
                 path,
+                max_depth: 8,
             });
         }
     }
     roots
+}
+
+fn wechat_storage_roots() -> Vec<PathBuf> {
+    Vec::new()
 }
 
 fn user_profile() -> Option<PathBuf> {
@@ -1376,6 +1735,28 @@ fn dir_size(path: &Path) -> u64 {
         .fold(0, u64::saturating_add)
 }
 
+fn dir_size_limited(path: &Path, depth: usize) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if meta.file_type().is_symlink() {
+        return 0;
+    }
+    if meta.is_file() {
+        return meta.len();
+    }
+    if depth == 0 {
+        return 0;
+    }
+    let Ok(entries) = fs::read_dir(path) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|entry| dir_size_limited(&entry.path(), depth - 1))
+        .fold(0, u64::saturating_add)
+}
+
 fn file_size(path: &Path) -> u64 {
     fs::metadata(path).map(|meta| meta.len()).unwrap_or(0)
 }
@@ -1405,7 +1786,16 @@ fn analyze_path(path: &Path) -> Vec<String> {
     }
 }
 
-fn collect_duplicate_candidates(path: &Path, buckets: &mut HashMap<u64, Vec<PathBuf>>) {
+fn collect_duplicate_candidates_filtered(
+    path: &Path,
+    buckets: &mut HashMap<u64, Vec<PathBuf>>,
+    min_size: u64,
+    wechat_only: bool,
+    excluded_roots: &[PathBuf],
+) {
+    if excluded_roots.iter().any(|root| path.starts_with(root)) {
+        return;
+    }
     let Ok(meta) = fs::symlink_metadata(path) else {
         return;
     };
@@ -1413,7 +1803,7 @@ fn collect_duplicate_candidates(path: &Path, buckets: &mut HashMap<u64, Vec<Path
         return;
     }
     if meta.is_file() {
-        if meta.len() >= DUPLICATE_MIN_SIZE {
+        if meta.len() >= min_size && (!wechat_only || is_wechat_duplicate_file(path)) {
             buckets
                 .entry(meta.len())
                 .or_default()
@@ -1426,7 +1816,13 @@ fn collect_duplicate_candidates(path: &Path, buckets: &mut HashMap<u64, Vec<Path
         return;
     };
     for entry in entries.flatten() {
-        collect_duplicate_candidates(&entry.path(), buckets);
+        collect_duplicate_candidates_filtered(
+            &entry.path(),
+            buckets,
+            min_size,
+            wechat_only,
+            excluded_roots,
+        );
     }
 }
 
@@ -1465,6 +1861,21 @@ fn hash_file(path: &Path) -> Option<String> {
         hasher.update(&buffer[..read]);
     }
     Some(hasher.finalize().to_hex().to_string())
+}
+
+fn hash_file_md5(path: &Path) -> Option<String> {
+    let file = fs::File::open(path).ok()?;
+    let mut reader = std::io::BufReader::new(file);
+    let mut context = md5::Context::new();
+    let mut buffer = [0u8; 1024 * 1024];
+    loop {
+        let count = reader.read(&mut buffer).ok()?;
+        if count == 0 {
+            break;
+        }
+        context.consume(&buffer[..count]);
+    }
+    Some(format!("{:x}", context.compute()))
 }
 
 fn choose_duplicate_keep_index(paths: &[PathBuf]) -> usize {
@@ -1667,8 +2078,108 @@ fn build_installed_tokens(entries: &[UninstallEntry]) -> HashSet<String> {
         if !normalized.is_empty() {
             tokens.insert(normalized);
         }
+        for alias in app_alias_tokens(&entry.display_name) {
+            tokens.insert(alias.to_string());
+        }
     }
     tokens
+}
+
+fn app_alias_tokens(value: &str) -> Vec<&'static str> {
+    let lower = value.to_ascii_lowercase();
+    let mut aliases = Vec::new();
+    if value.contains("微信")
+        || lower.contains("wechat")
+        || lower.contains("weixin")
+        || lower.contains("xwechat")
+    {
+        aliases.extend(["wechat", "weixin", "xwechat"]);
+    }
+    if lower.contains("qq") || value.contains("腾讯QQ") || value.contains("腾讯 qq") || value.contains("tim") {
+        aliases.extend(["qq", "tencentfiles"]);
+    }
+    if value.contains("企业微信") || lower.contains("wecom") || lower.contains("wxwork") {
+        aliases.extend(["wecom", "wxwork"]);
+    }
+    if value.contains("钉钉") || lower.contains("dingtalk") {
+        aliases.push("dingtalk");
+    }
+    if value.contains("飞书") || lower.contains("feishu") || lower.contains("lark") {
+        aliases.extend(["feishu", "lark"]);
+    }
+    if lower.contains("wps") || value.contains("金山") || value.contains("WPS") {
+        aliases.extend(["wps", "kingsoft"]);
+    }
+    if value.contains("百度网盘") || lower.contains("baidunetdisk") || lower.contains("baidu netdisk") {
+        aliases.extend(["baidunetdisk", "baiduyun"]);
+    }
+    if value.contains("夸克") || lower.contains("quark") {
+        aliases.extend(["quark", "quarkpan"]);
+    }
+    if value.contains("无畏契约") || lower.contains("valorant") || lower.contains("riot") {
+        aliases.extend(["valorant", "riot", "aclos"]);
+    }
+    if lower.contains("onedrive") {
+        aliases.push("onedrive");
+    }
+    if lower.contains("docker") {
+        aliases.push("docker");
+    }
+    if lower.contains("node.js") || lower.contains("nodejs") || lower == "node" {
+        aliases.extend(["nodejs", "node", "npm"]);
+    }
+    if lower.contains("pnpm") {
+        aliases.push("pnpm");
+    }
+    if lower.contains("yarn") {
+        aliases.push("yarn");
+    }
+    if lower.contains("gradle") {
+        aliases.push("gradle");
+    }
+    if lower.contains("jetbrains")
+        || lower.contains("pycharm")
+        || lower.contains("intellij")
+        || lower.contains("webstorm")
+        || lower.contains("clion")
+        || lower.contains("goland")
+        || lower.contains("rider")
+    {
+        aliases.extend(["jetbrains", "pycharm", "intellijidea", "webstorm", "clion", "goland", "rider"]);
+    }
+    if lower.contains("visual studio code") || lower.contains("vscode") {
+        aliases.push("vscode");
+    }
+    if lower.contains("android studio") {
+        aliases.extend(["androidstudio", "gradle"]);
+    }
+    if lower.contains("adobe")
+        || lower.contains("photoshop")
+        || lower.contains("premiere")
+        || lower.contains("after effects")
+        || lower.contains("lightroom")
+    {
+        aliases.extend(["adobe", "photoshop", "premierepro", "aftereffects", "lightroom"]);
+    }
+    if lower.contains("steam") {
+        aliases.push("steam");
+    }
+    if lower.contains("epic games") || lower.contains("epicgames") {
+        aliases.extend(["epicgames", "epicgameslauncher"]);
+    }
+    if lower.contains("unity") {
+        aliases.push("unity");
+    }
+    if lower.contains("unreal") {
+        aliases.extend(["unreal", "unrealengine"]);
+    }
+    if value.contains("迅雷") || lower.contains("thunder") {
+        aliases.extend(["thunder", "thundernetwork"]);
+    }
+    if value.contains("适用于 Linux 的 Windows 子系统") || lower.contains("wsl") {
+        aliases.push("wsl");
+    }
+    aliases
 }
 
 fn normalize_name(value: &str) -> String {
@@ -1689,43 +2200,555 @@ fn matches_installed(name: &str, installed_tokens: &HashSet<String>) -> bool {
         .any(|token| token == &normalized || token.contains(&normalized) || normalized.contains(token))
 }
 
-fn known_residue_guidance(name: &str) -> Option<(&'static str, &'static str, &'static str)> {
+fn matches_any_installed(names: &[&str], installed_tokens: &HashSet<String>) -> bool {
+    names.iter().any(|name| matches_installed(name, installed_tokens))
+}
+
+#[derive(Clone, Copy)]
+enum ResidueRuleMode {
+    ManualOnly,
+    SafeIfUninstalled,
+}
+
+#[derive(Clone, Copy)]
+struct ResidueMaintenanceRule {
+    name: &'static str,
+    tokens: &'static [&'static str],
+    mode: ResidueRuleMode,
+    hint: &'static str,
+    steps: &'static str,
+}
+
+struct ResiduePathProfile {
+    title: String,
+    subtitle: String,
+    hint: String,
+    steps: String,
+    can_clean_directly: bool,
+    risk: RiskLevel,
+    analysis_notes: Vec<String>,
+}
+
+fn residue_maintenance_rules() -> [ResidueMaintenanceRule; 16] {
+    [
+        ResidueMaintenanceRule {
+            name: "WPS / Kingsoft",
+            tokens: &["kingsoft", "wps"],
+            mode: ResidueRuleMode::ManualOnly,
+            hint: "建议先检查 WPS 备份与本地缓存，再决定是否删除",
+            steps: "先打开目录确认是否为备份、缓存或云文档残留。优先在 WPS 内部清理备份管理，再处理该目录。",
+        },
+        ResidueMaintenanceRule {
+            name: "腾讯系目录",
+            tokens: &["wechat", "weixin", "xwechat", "tencent files", "qq", "tim", "wecom", "wxwork"],
+            mode: ResidueRuleMode::ManualOnly,
+            hint: "建议先在微信/QQ 内部迁移文件保存位置，再处理残留目录",
+            steps: "如果是微信或 QQ 相关目录，先在软件的文件管理或存储管理中把保存路径迁到 D 盘，再删除已确认无用的残留目录。",
+        },
+        ResidueMaintenanceRule {
+            name: "办公与协作软件",
+            tokens: &["dingtalk", "feishu", "lark"],
+            mode: ResidueRuleMode::ManualOnly,
+            hint: "建议先确认是否还有聊天记录、缓存或企业数据需要保留",
+            steps: "钉钉、飞书、企业微信等目录可能包含聊天缓存、登录信息和企业配置。优先在软件内部清理，再处理残留目录。",
+        },
+        ResidueMaintenanceRule {
+            name: "网盘与同步软件",
+            tokens: &["baidunetdisk", "baiduyun", "quark", "quarkpan"],
+            mode: ResidueRuleMode::ManualOnly,
+            hint: "网盘目录可能包含离线文件和同步数据，建议先人工确认",
+            steps: "百度网盘、夸克网盘等目录可能包含离线文件、同步缓存和登录信息。优先在软件内部释放空间或迁移下载目录，再处理残留目录。",
+        },
+        ResidueMaintenanceRule {
+            name: "OneDrive",
+            tokens: &["onedrive"],
+            mode: ResidueRuleMode::ManualOnly,
+            hint: "优先启用按需文件，不要直接删同步目录",
+            steps: "先在 OneDrive 设置中启用按需文件，并对不常用文件执行“释放空间”。确认不再同步后，再处理残留目录。",
+        },
+        ResidueMaintenanceRule {
+            name: "Riot / VALORANT",
+            tokens: &["riot", "valorant", "aclos"],
+            mode: ResidueRuleMode::ManualOnly,
+            hint: "建议先确认录制目录和游戏缓存是否已迁移",
+            steps: "如果与 VALORANT 或无畏时刻相关，先在游戏或录制工具中修改保存路径，再处理旧目录。",
+        },
+        ResidueMaintenanceRule {
+            name: "容器/虚拟化",
+            tokens: &["docker", "wsl", "hyper-v", "virtualbox"],
+            mode: ResidueRuleMode::ManualOnly,
+            hint: "建议先确认镜像和发行版是否仍在使用",
+            steps: "Docker、WSL 或虚拟化相关目录可能包含镜像和数据盘，不要直接删除。先在对应工具中卸载或清理。",
+        },
+        ResidueMaintenanceRule {
+            name: "JetBrains / IDE",
+            tokens: &["jetbrains", "pycharm", "intellijidea", "webstorm", "clion", "goland", "rider", "androidstudio", "vscode"],
+            mode: ResidueRuleMode::ManualOnly,
+            hint: "开发工具目录常包含插件、索引、配置和项目历史，建议先人工确认",
+            steps: "IDE 目录可能包含插件、索引、配置和草稿历史。先确认软件是否仍在使用，再决定保留设置还是删除残留。",
+        },
+        ResidueMaintenanceRule {
+            name: "Node.js 与包管理器",
+            tokens: &["nodejs", "npm", "pnpm", "yarn"],
+            mode: ResidueRuleMode::ManualOnly,
+            hint: "Node 包缓存可释放空间，但仍建议先人工确认",
+            steps: "npm、pnpm、yarn 等目录通常是包缓存和下载缓存。若对应环境已卸载，可清理；若仍在使用，清理后会重新下载依赖。",
+        },
+        ResidueMaintenanceRule {
+            name: "Gradle / Android Studio",
+            tokens: &["gradle", "androidstudio"],
+            mode: ResidueRuleMode::ManualOnly,
+            hint: "Gradle 和 Android Studio 目录常包含依赖缓存与 SDK 信息，建议先人工确认",
+            steps: "Gradle、Android Studio 目录可能包含依赖缓存、索引和 SDK 配置。先确认项目和环境是否仍在使用，再处理残留目录。",
+        },
+        ResidueMaintenanceRule {
+            name: "Unity / Unreal",
+            tokens: &["unity", "unreal", "unrealengine"],
+            mode: ResidueRuleMode::ManualOnly,
+            hint: "游戏开发工具目录常包含导入缓存和构建缓存，建议先人工确认",
+            steps: "Unity、Unreal 目录可能包含编辑器缓存、Shader 缓存和构建缓存。先确认项目和引擎是否仍在使用，再处理残留目录。",
+        },
+        ResidueMaintenanceRule {
+            name: "Adobe / 设计软件",
+            tokens: &["adobe", "photoshop", "premierepro", "aftereffects", "lightroom", "autodesk"],
+            mode: ResidueRuleMode::ManualOnly,
+            hint: "设计软件目录可能包含素材缓存、插件和用户配置，建议先人工确认",
+            steps: "Adobe、Autodesk 等目录可能包含媒体缓存、插件和用户配置。先在软件内部清理缓存，再处理残留目录。",
+        },
+        ResidueMaintenanceRule {
+            name: "游戏平台与下载器",
+            tokens: &["steam", "epicgames", "epicgameslauncher", "thunder", "thundernetwork"],
+            mode: ResidueRuleMode::ManualOnly,
+            hint: "游戏平台和下载器目录可能包含下载记录、缓存和登录信息，建议先人工确认",
+            steps: "Steam、Epic、迅雷等目录可能包含下载配置、历史任务和登录信息。优先在软件内部清理，再处理残留目录。",
+        },
+        ResidueMaintenanceRule {
+            name: "缓存目录",
+            tokens: &["cache", "caches", "gpucache", "code cache", "shadercache", "dawncache"],
+            mode: ResidueRuleMode::SafeIfUninstalled,
+            hint: "命中通用维护表，可在软件已卸载时直接清理",
+            steps: "这是缓存类目录。若对应软件已卸载且目录长期未更新，通常可以直接移入回收站。",
+        },
+        ResidueMaintenanceRule {
+            name: "日志与崩溃目录",
+            tokens: &["logs", "log", "crash", "crashes", "crashreports", "reports"],
+            mode: ResidueRuleMode::SafeIfUninstalled,
+            hint: "命中通用维护表，可在软件已卸载时直接清理",
+            steps: "这是日志或崩溃报告目录。若对应软件已卸载且目录长期未更新，通常可以直接移入回收站。",
+        },
+        ResidueMaintenanceRule {
+            name: "升级与安装残留目录",
+            tokens: &["update", "updater", "installer", "install", "package", "staging", "patch", "temp"],
+            mode: ResidueRuleMode::SafeIfUninstalled,
+            hint: "命中通用维护表，可在软件已卸载时直接清理",
+            steps: "这是升级、安装或临时残留目录。若对应软件已卸载且目录长期未更新，通常可以直接移入回收站。",
+        },
+    ]
+}
+
+fn known_residue_guidance(name: &str) -> Option<ResidueMaintenanceRule> {
     let lower = name.to_ascii_lowercase();
+    residue_maintenance_rules()
+        .into_iter()
+        .find(|rule| rule.tokens.iter().any(|token| lower.contains(token)))
+}
+
+fn residue_path_profile(
+    path: &Path,
+    relative: &str,
+    installed_tokens: &HashSet<String>,
+) -> Option<ResiduePathProfile> {
+    let lower = relative.replace('/', "\\").to_ascii_lowercase();
+
+    if lower.ends_with("tencent\\xwechat") || lower.contains("tencent\\xwechat\\") {
+        return Some(ResiduePathProfile {
+            title: "微信（新版）运行目录 xwechat".to_string(),
+            subtitle: "小程序、配置、运行缓存".to_string(),
+            hint: "不要直接删除整个 xwechat 目录，优先在微信内清理缓存或只处理 Cache / Temp 子目录".to_string(),
+            steps: "处理步骤:\n1. 不要直接删除整个 xwechat 目录，否则可能导致小程序异常、登录状态丢失或设置重置。\n2. 先在微信里打开“设置 → 存储空间管理”清理缓存。\n3. 如需手动处理，只建议优先查看 Cache、Temp 等缓存子目录。\n4. 目录体积通常为几百 MB 到几 GB，主要来自小程序缓存。".to_string(),
+            can_clean_directly: false,
+            risk: RiskLevel::High,
+            analysis_notes: vec![
+                "识别软件: 微信（新版）".to_string(),
+                "目录用途: 小程序、配置、运行缓存".to_string(),
+                "空间占用: 通常几百 MB 到几 GB，主要来自小程序缓存".to_string(),
+            ],
+        });
+    }
+
+    if lower.ends_with("tencent\\wechat") || lower.contains("tencent\\wechat\\") {
+        let has_new_wechat_sibling = path
+            .parent()
+            .map(|parent| parent.join("xwechat").exists())
+            .unwrap_or(false);
+        let current_wechat_present =
+            matches_installed("wechat", installed_tokens) || matches_installed("xwechat", installed_tokens);
+        let can_clean_directly = has_new_wechat_sibling || !current_wechat_present;
+        let subtitle = if can_clean_directly {
+            "旧版微信（3.9 及以下）配置与缓存残留，可清理"
+        } else {
+            "旧版微信（3.9 及以下）的配置与缓存"
+        };
+        let hint = if can_clean_directly {
+            "已识别为旧版微信目录，满足条件时可直接清理残留"
+        } else {
+            "先确认当前是否仍在使用旧版微信，再决定是否清理"
+        };
+        let steps = if can_clean_directly {
+            "处理步骤:\n1. 该目录通常属于旧版微信（3.9 及以下）的配置与缓存。\n2. 如果当前已经迁移到新版 xwechat，或微信已卸载，可直接把这个旧目录移入回收站。\n3. 清理后重新扫描，确认空间是否已释放。"
+        } else {
+            "处理步骤:\n1. 先确认当前是否仍在使用旧版微信。\n2. 如果已迁移到新版 xwechat 或旧版已卸载，这个目录通常可以清理。\n3. 如果不确定，先备份目录后再处理。"
+        };
+        let mut notes = vec![
+            "识别软件: 旧版微信 WeChat".to_string(),
+            "目录用途: 旧版微信（3.9 及以下）的配置与缓存".to_string(),
+        ];
+        if has_new_wechat_sibling {
+            notes.push("检测到同级 xwechat 目录，说明当前机器大概率已存在新版微信目录".to_string());
+        }
+        return Some(ResiduePathProfile {
+            title: "旧版微信目录 WeChat".to_string(),
+            subtitle: subtitle.to_string(),
+            hint: hint.to_string(),
+            steps: steps.to_string(),
+            can_clean_directly,
+            risk: if can_clean_directly { RiskLevel::Medium } else { RiskLevel::High },
+            analysis_notes: notes,
+        });
+    }
+
+    if lower.ends_with("tencent\\qq") || lower.contains("tencent\\qq\\") {
+        return Some(ResiduePathProfile {
+            title: "腾讯 QQ 运行目录".to_string(),
+            subtitle: "配置、缓存、登录信息".to_string(),
+            hint: "不要直接删除整个 QQ 目录，优先在 QQ 内部清理文件和缓存".to_string(),
+            steps: "处理步骤:\n1. 不要直接删除整个 QQ 运行目录。\n2. 先在 QQ 的文件管理或存储清理中迁移文件保存位置，并清理缓存和接收文件。\n3. 如果 QQ 已卸载，再把这个目录当成残留候选处理。".to_string(),
+            can_clean_directly: false,
+            risk: RiskLevel::High,
+            analysis_notes: vec![
+                "识别软件: 腾讯 QQ".to_string(),
+                "目录用途: 配置、缓存、登录信息".to_string(),
+            ],
+        });
+    }
+
+    if lower.ends_with("tencent\\tim") || lower.contains("tencent\\tim\\") {
+        return Some(ResiduePathProfile {
+            title: "TIM 运行目录".to_string(),
+            subtitle: "配置、缓存、登录信息".to_string(),
+            hint: "不要直接删除整个 TIM 目录，优先在 TIM 内部清理文件和缓存".to_string(),
+            steps: "处理步骤:\n1. 不要直接删除整个 TIM 运行目录。\n2. 先在 TIM 的文件管理中调整接收文件保存位置，并清理缓存。\n3. 如果 TIM 已卸载，再把这个目录当成残留候选处理。".to_string(),
+            can_clean_directly: false,
+            risk: RiskLevel::High,
+            analysis_notes: vec![
+                "识别软件: TIM".to_string(),
+                "目录用途: 配置、缓存、登录信息".to_string(),
+            ],
+        });
+    }
+
     if lower.contains("kingsoft") || lower.contains("wps") {
-        return Some((
-            "WPS / Kingsoft",
-            "建议先检查 WPS 备份与本地缓存，再决定是否删除",
-            "先打开目录确认是否为备份、缓存或云文档残留。优先在 WPS 内部清理备份管理，再处理该目录。",
-        ));
+        return Some(ResiduePathProfile {
+            title: "WPS / 金山目录".to_string(),
+            subtitle: "配置、模板、备份或缓存".to_string(),
+            hint: "优先在 WPS 内部处理备份和缓存，不要直接删除整目录".to_string(),
+            steps: "处理步骤:\n1. 该目录可能包含 WPS 配置、模板、备份或缓存。\n2. 优先在 WPS 内部检查备份管理和本地缓存。\n3. 如果 WPS 已卸载，再人工确认目录内容后处理残留。".to_string(),
+            can_clean_directly: false,
+            risk: RiskLevel::High,
+            analysis_notes: vec![
+                "识别软件: WPS / 金山办公".to_string(),
+                "目录用途: 配置、模板、备份或缓存".to_string(),
+            ],
+        });
     }
-    if lower.contains("tencent") || lower.contains("wechat") || lower.contains("weixin") {
-        return Some((
-            "腾讯系目录",
-            "建议先在微信/QQ 内部迁移文件保存位置，再处理残留目录",
-            "如果是微信或 QQ 相关目录，先在软件的文件管理或存储管理中把保存路径迁到 D 盘，再删除已确认无用的残留目录。",
-        ));
+
+    if lower.contains("docker") || lower.contains(".docker") {
+        return Some(ResiduePathProfile {
+            title: "Docker 数据目录".to_string(),
+            subtitle: "镜像、容器配置或缓存".to_string(),
+            hint: "不要直接删除 Docker 目录，先在 Docker Desktop 内清理".to_string(),
+            steps: "处理步骤:\n1. Docker 目录可能包含镜像、容器配置和数据卷信息。\n2. 优先在 Docker Desktop 里执行清理或卸载。\n3. 确认 Docker 已不再使用后，再处理残留目录。".to_string(),
+            can_clean_directly: false,
+            risk: RiskLevel::High,
+            analysis_notes: vec![
+                "识别软件: Docker".to_string(),
+                "目录用途: 镜像、容器配置或缓存".to_string(),
+            ],
+        });
     }
-    if lower.contains("onedrive") {
-        return Some((
-            "OneDrive",
-            "优先启用按需文件，不要直接删同步目录",
-            "先在 OneDrive 设置中启用按需文件，并对不常用文件执行“释放空间”。确认不再同步后，再处理残留目录。",
-        ));
+
+    if lower.contains("wecom") || lower.contains("wxwork") {
+        return Some(ResiduePathProfile {
+            title: "企业微信目录".to_string(),
+            subtitle: "聊天缓存、配置或企业数据".to_string(),
+            hint: "不要直接删除整个企业微信目录，优先在软件内部清理".to_string(),
+            steps: "处理步骤:\n1. 企业微信目录可能包含聊天缓存、配置和企业数据。\n2. 优先在企业微信内部清理缓存并迁移文件保存位置。\n3. 如果企业微信已卸载，再人工确认后处理残留目录。".to_string(),
+            can_clean_directly: false,
+            risk: RiskLevel::High,
+            analysis_notes: vec![
+                "识别软件: 企业微信".to_string(),
+                "目录用途: 聊天缓存、配置或企业数据".to_string(),
+            ],
+        });
     }
-    if lower.contains("riot") || lower.contains("valorant") || lower.contains("aclos") {
-        return Some((
-            "Riot / VALORANT",
-            "建议先确认录制目录和游戏缓存是否已迁移",
-            "如果与 VALORANT 或无畏时刻相关，先在游戏或录制工具中修改保存路径，再处理旧目录。",
-        ));
+
+    if lower.contains("dingtalk") {
+        return Some(ResiduePathProfile {
+            title: "钉钉目录".to_string(),
+            subtitle: "聊天缓存、配置或企业数据".to_string(),
+            hint: "不要直接删除整个钉钉目录，优先在软件内部清理".to_string(),
+            steps: "处理步骤:\n1. 钉钉目录可能包含聊天缓存、配置和企业数据。\n2. 优先在钉钉内部清理缓存和下载文件。\n3. 如果钉钉已卸载，再人工确认后处理残留目录。".to_string(),
+            can_clean_directly: false,
+            risk: RiskLevel::High,
+            analysis_notes: vec![
+                "识别软件: 钉钉".to_string(),
+                "目录用途: 聊天缓存、配置或企业数据".to_string(),
+            ],
+        });
     }
-    if lower.contains("docker") || lower.contains("wsl") {
-        return Some((
-            "容器/虚拟化",
-            "建议先确认镜像和发行版是否仍在使用",
-            "Docker、WSL 或虚拟化相关目录可能包含镜像和数据盘，不要直接删除。先在对应工具中卸载或清理。",
-        ));
+
+    if lower.contains("feishu") || lower.contains("lark") {
+        return Some(ResiduePathProfile {
+            title: "飞书目录".to_string(),
+            subtitle: "聊天缓存、配置或协作数据".to_string(),
+            hint: "不要直接删除整个飞书目录，优先在软件内部清理".to_string(),
+            steps: "处理步骤:\n1. 飞书目录可能包含聊天缓存、配置和协作数据。\n2. 优先在飞书内部清理缓存和下载文件。\n3. 如果飞书已卸载，再人工确认后处理残留目录。".to_string(),
+            can_clean_directly: false,
+            risk: RiskLevel::High,
+            analysis_notes: vec![
+                "识别软件: 飞书 / Lark".to_string(),
+                "目录用途: 聊天缓存、配置或协作数据".to_string(),
+            ],
+        });
     }
+
+    if lower.contains("baidunetdisk") || lower.contains("baiduyun") {
+        return Some(ResiduePathProfile {
+            title: "百度网盘目录".to_string(),
+            subtitle: "离线文件、缓存或同步数据".to_string(),
+            hint: "网盘目录可能包含离线文件和同步数据，建议先人工确认".to_string(),
+            steps: "处理步骤:\n1. 百度网盘目录可能包含离线文件、缓存和同步数据。\n2. 优先在软件内部释放空间或迁移下载目录。\n3. 如果百度网盘已卸载，再人工确认后处理残留目录。".to_string(),
+            can_clean_directly: false,
+            risk: RiskLevel::High,
+            analysis_notes: vec![
+                "识别软件: 百度网盘".to_string(),
+                "目录用途: 离线文件、缓存或同步数据".to_string(),
+            ],
+        });
+    }
+
+    if lower.contains("quark") || lower.contains("quarkpan") {
+        return Some(ResiduePathProfile {
+            title: "夸克网盘目录".to_string(),
+            subtitle: "离线文件、缓存或同步数据".to_string(),
+            hint: "网盘目录可能包含离线文件和同步数据，建议先人工确认".to_string(),
+            steps: "处理步骤:\n1. 夸克目录可能包含离线文件、缓存和同步数据。\n2. 优先在夸克内部释放空间或迁移下载目录。\n3. 如果夸克已卸载，再人工确认后处理残留目录。".to_string(),
+            can_clean_directly: false,
+            risk: RiskLevel::High,
+            analysis_notes: vec![
+                "识别软件: 夸克 / 夸克网盘".to_string(),
+                "目录用途: 离线文件、缓存或同步数据".to_string(),
+            ],
+        });
+    }
+
+    if lower.contains("npm-cache") || lower.contains("\\npm\\cache") || lower.contains("\\npm-cache\\") {
+        let can_clean_directly = !matches_any_installed(&["nodejs", "npm"], installed_tokens);
+        return Some(ResiduePathProfile {
+            title: "npm 缓存目录".to_string(),
+            subtitle: if can_clean_directly {
+                "Node.js 包缓存残留，可清理"
+            } else {
+                "Node.js 包缓存"
+            }
+            .to_string(),
+            hint: if can_clean_directly {
+                "已识别为 npm 缓存，在 Node.js 环境已移除时可直接清理"
+            } else {
+                "清理 npm 缓存会释放空间，但后续安装依赖时需要重新下载"
+            }
+            .to_string(),
+            steps: "处理步骤:\n1. 这是 npm 的包缓存目录。\n2. 如果 Node.js 环境已卸载，可直接把它当成残留清理。\n3. 如果仍在使用 Node.js，清理后会重新下载依赖，但不会影响源码项目。".to_string(),
+            can_clean_directly,
+            risk: if can_clean_directly { RiskLevel::Low } else { RiskLevel::Medium },
+            analysis_notes: vec![
+                "识别软件: npm / Node.js".to_string(),
+                "目录用途: 包缓存与下载缓存".to_string(),
+            ],
+        });
+    }
+
+    if lower.contains("pnpm-store") || lower.contains(".pnpm-store") || lower.contains("pnpm\\store") {
+        let can_clean_directly = !matches_any_installed(&["pnpm", "nodejs"], installed_tokens);
+        return Some(ResiduePathProfile {
+            title: "pnpm 缓存目录".to_string(),
+            subtitle: if can_clean_directly {
+                "pnpm 依赖缓存残留，可清理"
+            } else {
+                "pnpm 依赖缓存"
+            }
+            .to_string(),
+            hint: if can_clean_directly {
+                "已识别为 pnpm 缓存，在 Node.js / pnpm 环境已移除时可直接清理"
+            } else {
+                "清理 pnpm 缓存会释放空间，但后续安装依赖时需要重新下载"
+            }
+            .to_string(),
+            steps: "处理步骤:\n1. 这是 pnpm 的依赖缓存目录。\n2. 如果 Node.js / pnpm 环境已卸载，可直接把它当成残留清理。\n3. 如果仍在使用，清理后会重新下载依赖，但不会影响源码项目。".to_string(),
+            can_clean_directly,
+            risk: if can_clean_directly { RiskLevel::Low } else { RiskLevel::Medium },
+            analysis_notes: vec![
+                "识别软件: pnpm".to_string(),
+                "目录用途: 依赖缓存与下载缓存".to_string(),
+            ],
+        });
+    }
+
+    if lower.contains(".gradle") || lower.contains("gradle\\caches") {
+        let can_clean_directly = !matches_any_installed(&["gradle", "androidstudio"], installed_tokens);
+        return Some(ResiduePathProfile {
+            title: "Gradle 缓存目录".to_string(),
+            subtitle: if can_clean_directly {
+                "Gradle / Android Studio 缓存残留，可清理"
+            } else {
+                "Gradle / Android Studio 缓存"
+            }
+            .to_string(),
+            hint: if can_clean_directly {
+                "已识别为 Gradle 缓存，在开发环境已移除时可直接清理"
+            } else {
+                "清理 Gradle 缓存会释放空间，但后续构建时需要重新下载依赖"
+            }
+            .to_string(),
+            steps: "处理步骤:\n1. 这是 Gradle 或 Android Studio 的依赖缓存目录。\n2. 如果开发环境已卸载，可直接把它当成残留清理。\n3. 如果仍在使用，清理后会重新下载依赖并重建缓存。".to_string(),
+            can_clean_directly,
+            risk: if can_clean_directly { RiskLevel::Low } else { RiskLevel::Medium },
+            analysis_notes: vec![
+                "识别软件: Gradle / Android Studio".to_string(),
+                "目录用途: 依赖缓存、索引和构建缓存".to_string(),
+            ],
+        });
+    }
+
+    if lower == "code" || lower.starts_with("code\\") || lower.contains("microsoft vscode") {
+        return Some(ResiduePathProfile {
+            title: "VS Code 目录".to_string(),
+            subtitle: "插件、配置、缓存或工作区历史".to_string(),
+            hint: "VS Code 目录常包含插件和配置，建议先人工确认".to_string(),
+            steps: "处理步骤:\n1. 该目录可能包含 VS Code 插件、配置、缓存和工作区历史。\n2. 如果软件仍在使用，不建议直接删除整个目录。\n3. 如果 VS Code 已卸载，可先备份设置，再处理残留目录。".to_string(),
+            can_clean_directly: false,
+            risk: RiskLevel::Medium,
+            analysis_notes: vec![
+                "识别软件: Visual Studio Code".to_string(),
+                "目录用途: 插件、配置、缓存或工作区历史".to_string(),
+            ],
+        });
+    }
+
+    if lower.contains("unity") {
+        return Some(ResiduePathProfile {
+            title: "Unity 目录".to_string(),
+            subtitle: "编辑器缓存、导入缓存或配置".to_string(),
+            hint: "Unity 目录可能包含编辑器缓存和导入缓存，建议先人工确认".to_string(),
+            steps: "处理步骤:\n1. Unity 目录可能包含编辑器缓存、导入缓存和用户配置。\n2. 如果 Unity 仍在使用，不建议直接删除整个目录。\n3. 如果 Unity 已卸载，可先确认是否还有项目依赖，再处理残留目录。".to_string(),
+            can_clean_directly: false,
+            risk: RiskLevel::Medium,
+            analysis_notes: vec![
+                "识别软件: Unity".to_string(),
+                "目录用途: 编辑器缓存、导入缓存或配置".to_string(),
+            ],
+        });
+    }
+
+    if lower.contains("unrealengine") || lower.contains("unreal") {
+        return Some(ResiduePathProfile {
+            title: "Unreal Engine 目录".to_string(),
+            subtitle: "Shader 缓存、派生数据或配置".to_string(),
+            hint: "Unreal 目录可能包含 Shader 缓存和派生数据，建议先人工确认".to_string(),
+            steps: "处理步骤:\n1. Unreal 目录可能包含 Shader 缓存、派生数据和配置。\n2. 如果 Unreal 仍在使用，不建议直接删除整个目录。\n3. 如果 Unreal 已卸载，可先确认是否还有项目依赖，再处理残留目录。".to_string(),
+            can_clean_directly: false,
+            risk: RiskLevel::Medium,
+            analysis_notes: vec![
+                "识别软件: Unreal Engine".to_string(),
+                "目录用途: Shader 缓存、派生数据或配置".to_string(),
+            ],
+        });
+    }
+
+    if lower.contains("jetbrains")
+        || lower.contains("pycharm")
+        || lower.contains("intellijidea")
+        || lower.contains("webstorm")
+        || lower.contains("clion")
+        || lower.contains("goland")
+        || lower.contains("rider")
+        || lower.contains("androidstudio")
+    {
+        return Some(ResiduePathProfile {
+            title: "JetBrains / IDE 目录".to_string(),
+            subtitle: "配置、插件、索引或缓存".to_string(),
+            hint: "开发工具目录常包含插件和配置，建议先人工确认".to_string(),
+            steps: "处理步骤:\n1. 该目录可能包含 IDE 配置、插件、索引和历史缓存。\n2. 如果软件仍在使用，不建议直接删除整个目录。\n3. 如果软件已卸载，可先备份设置，再处理残留目录。".to_string(),
+            can_clean_directly: false,
+            risk: RiskLevel::Medium,
+            analysis_notes: vec![
+                "识别软件: JetBrains / 开发工具".to_string(),
+                "目录用途: 配置、插件、索引或缓存".to_string(),
+            ],
+        });
+    }
+
+    if lower.contains("adobe")
+        || lower.contains("photoshop")
+        || lower.contains("premiere")
+        || lower.contains("aftereffects")
+        || lower.contains("lightroom")
+        || lower.contains("autodesk")
+    {
+        return Some(ResiduePathProfile {
+            title: "设计软件目录".to_string(),
+            subtitle: "媒体缓存、插件或用户配置".to_string(),
+            hint: "设计软件目录常包含媒体缓存和插件，建议先人工确认".to_string(),
+            steps: "处理步骤:\n1. Adobe、Autodesk 等目录可能包含媒体缓存、插件和用户配置。\n2. 优先在软件内部清理缓存。\n3. 如果软件已卸载，再人工确认后处理残留目录。".to_string(),
+            can_clean_directly: false,
+            risk: RiskLevel::Medium,
+            analysis_notes: vec![
+                "识别软件: Adobe / Autodesk / 设计软件".to_string(),
+                "目录用途: 媒体缓存、插件或用户配置".to_string(),
+            ],
+        });
+    }
+
+    if lower.contains("steam") || lower.contains("epicgames") || lower.contains("epic games") {
+        return Some(ResiduePathProfile {
+            title: "游戏平台目录".to_string(),
+            subtitle: "下载配置、缓存或登录信息".to_string(),
+            hint: "游戏平台目录可能保留下载和登录信息，建议先人工确认".to_string(),
+            steps: "处理步骤:\n1. Steam、Epic 等目录可能包含下载配置、缓存和登录信息。\n2. 优先在平台客户端内执行清理。\n3. 如果平台已卸载，再处理残留目录。".to_string(),
+            can_clean_directly: false,
+            risk: RiskLevel::Medium,
+            analysis_notes: vec![
+                "识别软件: Steam / Epic Games".to_string(),
+                "目录用途: 下载配置、缓存或登录信息".to_string(),
+            ],
+        });
+    }
+
+    if lower.contains("thunder") || lower.contains("thundernetwork") {
+        return Some(ResiduePathProfile {
+            title: "迅雷目录".to_string(),
+            subtitle: "下载配置、缓存或历史任务".to_string(),
+            hint: "迅雷目录可能包含历史任务和下载配置，建议先人工确认".to_string(),
+            steps: "处理步骤:\n1. 迅雷目录可能包含下载配置、历史任务和缓存。\n2. 优先在迅雷内部清理下载记录和缓存。\n3. 如果迅雷已卸载，再处理残留目录。".to_string(),
+            can_clean_directly: false,
+            risk: RiskLevel::Medium,
+            analysis_notes: vec![
+                "识别软件: 迅雷".to_string(),
+                "目录用途: 下载配置、缓存或历史任务".to_string(),
+            ],
+        });
+    }
+
     None
 }
 
@@ -1790,6 +2813,56 @@ fn extension_label(path: &Path) -> String {
         .unwrap_or_else(|| "(无扩展名)".to_string())
 }
 
+fn is_wechat_duplicate_file(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| value.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "jpg"
+            | "jpeg"
+            | "png"
+            | "gif"
+            | "bmp"
+            | "webp"
+            | "heic"
+            | "mp4"
+            | "mov"
+            | "avi"
+            | "mkv"
+            | "m4v"
+            | "flv"
+            | "wmv"
+            | "doc"
+            | "docx"
+            | "xls"
+            | "xlsx"
+            | "ppt"
+            | "pptx"
+            | "pdf"
+            | "zip"
+            | "rar"
+            | "7z"
+            | "txt"
+    )
+}
+
+fn wechat_file_category(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(|value| value.to_ascii_lowercase())
+        .unwrap_or_default()
+        .as_str()
+    {
+        "jpg" | "jpeg" | "png" | "gif" | "bmp" | "webp" | "heic" => "图片",
+        "mp4" | "mov" | "avi" | "mkv" | "m4v" | "flv" | "wmv" => "视频",
+        _ => "文件",
+    }
+}
+
 fn analyze_file_path(path: &Path, size_bytes: u64) -> Vec<String> {
     let mut lines = Vec::new();
     lines.push(format!("扩展名: {}", extension_label(path)));
@@ -1827,7 +2900,7 @@ fn analyze_directory_path(path: &Path) -> Vec<String> {
         }
         let size = if meta.is_dir() {
             dir_count += 1;
-            dir_size(&child)
+            dir_size_limited(&child, 2)
         } else {
             file_count += 1;
             meta.len()
@@ -1889,6 +2962,38 @@ fn root_totals_to_summary_entries(values: HashMap<String, u64>, limit: usize) ->
         .collect::<Vec<_>>();
     entries.sort_by(|left, right| right.size_bytes.cmp(&left.size_bytes));
     entries.truncate(limit);
+    entries
+}
+
+fn large_directory_summary(items: &[Item], fallback_roots: &HashMap<String, u64>) -> Vec<SummaryEntry> {
+    let mut buckets = HashMap::<String, SummaryEntry>::new();
+    for item in items
+        .iter()
+        .filter(|item| matches!(item.kind, ItemKind::LargeDirectory | ItemKind::Hotspot))
+    {
+        let label = if item.title.trim().is_empty() {
+            Path::new(&item.target)
+                .file_name()
+                .and_then(|value| value.to_str())
+                .unwrap_or("目录")
+                .to_string()
+        } else {
+            item.title.clone()
+        };
+        let entry = buckets.entry(label.clone()).or_insert(SummaryEntry {
+            label,
+            size_bytes: 0,
+            count: 0,
+        });
+        entry.size_bytes = entry.size_bytes.max(item.size_bytes);
+        entry.count += 1;
+    }
+    let mut entries = buckets.into_values().collect::<Vec<_>>();
+    if entries.is_empty() {
+        return root_totals_to_summary_entries(fallback_roots.clone(), 5);
+    }
+    entries.sort_by(|left, right| right.size_bytes.cmp(&left.size_bytes));
+    entries.truncate(5);
     entries
 }
 
