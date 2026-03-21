@@ -167,27 +167,20 @@ pub unsafe fn choose_folder(initial: Option<&str>, title: &str) -> Result<Option
     }
 }
 
-pub fn resolve_existing_path(candidates: &[&str]) -> Option<String> {
-    let mut roots = Vec::new();
-    if let Ok(exe) = env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            roots.push(dir.to_path_buf());
-        }
+pub fn write_embedded_asset(file_name: &str, bytes: &[u8]) -> Result<String, String> {
+    let output_dir = env::temp_dir().join("cdrive_cleaner");
+    fs::create_dir_all(&output_dir).map_err(|err| err.to_string())?;
+    let path = output_dir.join(file_name);
+    let should_write = match fs::read(&path) {
+        Ok(existing) => existing != bytes,
+        Err(_) => true,
+    };
+    if should_write {
+        fs::write(&path, bytes).map_err(|err| err.to_string())?;
     }
-    if let Ok(cwd) = env::current_dir() {
-        roots.push(cwd);
-    }
-    for root in roots {
-        for candidate in candidates {
-            let path = root.join(candidate);
-            if path.exists() {
-                if let Some(text) = path.to_str() {
-                    return Some(text.to_string());
-                }
-            }
-        }
-    }
-    None
+    path.to_str()
+        .map(|value| value.to_string())
+        .ok_or_else(|| "赞赏码输出路径编码失败。".to_string())
 }
 
 pub unsafe fn disable_hibernation() -> Result<String, String> {
