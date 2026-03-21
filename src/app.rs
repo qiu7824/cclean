@@ -204,6 +204,7 @@ enum ScanState {
 struct AppState {
     theme: Theme,
     page: Page,
+    has_scanned_once: bool,
     scan_state: ScanState,
     scan_progress: u8,
     scan_message: String,
@@ -222,6 +223,7 @@ impl AppState {
         Self {
             theme: Theme::default(),
             page: Page::Overview,
+            has_scanned_once: false,
             scan_state: ScanState::Idle,
             scan_progress: 0,
             scan_message: "等待扫描".to_string(),
@@ -229,7 +231,7 @@ impl AppState {
             selected: [None, None, None, None, None, None, None, None],
             scroll: [0, 0, 0, 0, 0, 0, 0, 0],
             hit_targets: Vec::new(),
-            status: "首次启动会自动扫描可清理内容。".to_string(),
+            status: "点击右上角“开始扫描”进行分析。".to_string(),
             after_scan_note: None,
             dialog: None,
             wechat_manual_roots: Vec::new(),
@@ -558,7 +560,6 @@ pub fn run() -> Result<(), String> {
 
         ShowWindow(hwnd, SW_SHOWDEFAULT);
         UpdateWindow(hwnd);
-        begin_scan(hwnd);
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
@@ -635,6 +636,7 @@ unsafe extern "system" fn window_proc(
                 match payload.result {
                     Ok(snapshot) => {
                         state.snapshot = snapshot;
+                        state.has_scanned_once = true;
                         state.scan_state = ScanState::Idle;
                         state.scan_progress = 100;
                         state.scan_message = "扫描完成".to_string();
@@ -773,15 +775,18 @@ unsafe fn paint(hwnd: HWND, state: &mut AppState) {
 unsafe fn draw_ui(hwnd: HWND, state: &mut AppState, hdc: *mut c_void, client: RECT) {
     state.hit_targets.clear();
     let shell = rect(client.left + 10, client.top + 10, client.right - 10, client.bottom - 10);
-    draw_round_rect(hdc, &shell, state.theme.surface, state.theme.border, 18);
+    draw_round_rect(hdc, &shell, state.theme.surface, state.theme.border, 14);
 
-    let sidebar = rect(shell.left, shell.top, shell.left + 212, shell.bottom);
+    let sidebar = rect(shell.left, shell.top, shell.left + 196, shell.bottom);
     let main = rect(sidebar.right + 1, shell.top, shell.right, shell.bottom);
-    let header = rect(main.left, main.top, main.right, main.top + 84);
-    let status_bar = rect(main.left, main.bottom - 42, main.right, main.bottom);
+    let header = rect(main.left, main.top, main.right, main.top + 76);
+    let status_bar = rect(main.left, main.bottom - 34, main.right, main.bottom);
     let content = rect(main.left, header.bottom + 1, main.right, status_bar.top - 1);
 
     fill_rect_color(hdc, &sidebar, state.theme.sidebar);
+    fill_rect_color(hdc, &main, state.theme.bg);
+    fill_rect_color(hdc, &header, state.theme.surface);
+    fill_rect_color(hdc, &status_bar, state.theme.surface);
     fill_rect_color(hdc, &rect(sidebar.right, shell.top, sidebar.right + 1, shell.bottom), state.theme.border);
     fill_rect_color(hdc, &rect(main.left, header.bottom, main.right, header.bottom + 1), state.theme.border);
     fill_rect_color(hdc, &rect(main.left, status_bar.top, main.right, status_bar.top + 1), state.theme.border);
@@ -797,13 +802,13 @@ unsafe fn draw_ui(hwnd: HWND, state: &mut AppState, hdc: *mut c_void, client: RE
     );
     draw_text_multiline(
         hdc,
-        "快速清理、应用专项、大文件、残留清理",
-        &rect(sidebar.left + 18, sidebar.top + 52, sidebar.right - 18, sidebar.top + 86),
+        "快速清理、应用专项\n大文件、残留清理",
+        &rect(sidebar.left + 18, sidebar.top + 52, sidebar.right - 18, sidebar.top + 88),
         state.theme.text_muted,
-        12,
+        11,
     );
 
-    let mut nav_top = sidebar.top + 108;
+    let mut nav_top = sidebar.top + 104;
     for page in Page::all() {
         let rc = rect(sidebar.left + 10, nav_top, sidebar.right - 10, nav_top + 40);
         let active = page == state.page;
@@ -849,7 +854,7 @@ unsafe fn draw_ui(hwnd: HWND, state: &mut AppState, hdc: *mut c_void, client: RE
     draw_text_multiline(
         hdc,
         &format!("可直接释放约 {}\n重复文件、微信专清支持单独扫描", format_bytes(reclaim)),
-        &rect(sidebar.left + 18, sidebar.bottom - 70, sidebar.right - 18, sidebar.bottom - 14),
+        &rect(sidebar.left + 18, sidebar.bottom - 66, sidebar.right - 18, sidebar.bottom - 12),
         state.theme.text_muted,
         10,
     );
@@ -893,6 +898,8 @@ unsafe fn draw_ui(hwnd: HWND, state: &mut AppState, hdc: *mut c_void, client: RE
             "扫描重复"
         } else if state.page == Page::Wechat {
             "扫描微信"
+        } else if !state.has_scanned_once {
+            "开始扫描"
         } else {
             "重新扫描"
         },
@@ -932,21 +939,37 @@ unsafe fn draw_ui(hwnd: HWND, state: &mut AppState, hdc: *mut c_void, client: RE
     draw_text(
         hdc,
         &status_line_text(state),
-        &rect(status_bar.left + 34, status_bar.top + 10, status_bar.right - 180, status_bar.bottom - 10),
+        &rect(status_bar.left + 34, status_bar.top + 8, status_bar.right - 180, status_bar.bottom - 8),
         state.theme.text_muted,
-        12,
+        11,
         false,
         false,
     );
     draw_text(
         hdc,
         &format!("可直接释放 {}", format_bytes(reclaim)),
-        &rect(status_bar.right - 160, status_bar.top + 10, status_bar.right - 18, status_bar.bottom - 10),
+        &rect(status_bar.right - 160, status_bar.top + 8, status_bar.right - 18, status_bar.bottom - 8),
         state.theme.text_muted,
-        12,
+        11,
         false,
         true,
     );
+
+    if matches!(state.scan_state, ScanState::Scanning | ScanState::Cleaning) {
+        fill_rect_color(
+            hdc,
+            &rect(main.left, status_bar.top - 2, main.right, status_bar.top),
+            state.theme.border,
+        );
+        let progress_width =
+            ((main.right - main.left) as i64 * state.scan_progress as i64 / 100).clamp(0, (main.right - main.left) as i64)
+                as i32;
+        fill_rect_color(
+            hdc,
+            &rect(main.left, status_bar.top - 2, main.left + progress_width, status_bar.top),
+            state.theme.accent,
+        );
+    }
 
     if state.dialog.is_some() {
         draw_dialog(state, hdc, client);
@@ -1132,15 +1155,14 @@ unsafe fn draw_overview(state: &mut AppState, hdc: *mut c_void, content: RECT) {
 }
 
 unsafe fn draw_about(state: &mut AppState, hdc: *mut c_void, content: RECT) {
+    let card_left = content.left + 16;
+    let card_right = content.right - 16;
+    let content_width = card_right - card_left - 36;
+
     let hero_text =
         "当前聚焦系统清理、应用专项、大文件、重复文件、微信专清和卸载残留处理。默认优先安全项，风险项先给路径和处理建议，再交给你确认。";
-    let hero_text_h = measure_text_multiline(hdc, hero_text, content.right - content.left - 68, 12, false);
-    let hero = rect(
-        content.left + 16,
-        content.top + 12,
-        content.right - 16,
-        content.top + 96 + hero_text_h,
-    );
+    let hero_text_h = measure_text_multiline(hdc, hero_text, content_width, 12, false).clamp(28, 72);
+    let hero = rect(card_left, content.top + 12, card_right, content.top + 98 + hero_text_h);
     draw_round_rect(hdc, &hero, state.theme.surface_alt, state.theme.border, 10);
     draw_text(
         hdc,
@@ -1160,10 +1182,17 @@ unsafe fn draw_about(state: &mut AppState, hdc: *mut c_void, content: RECT) {
         false,
         false,
     );
-    draw_text_multiline(hdc, hero_text, &rect(hero.left + 18, hero.top + 70, hero.right - 18, hero.bottom - 16), state.theme.text_muted, 12);
+    draw_text_multiline(
+        hdc,
+        hero_text,
+        &rect(hero.left + 18, hero.top + 70, hero.right - 18, hero.bottom - 16),
+        state.theme.text_muted,
+        12,
+    );
 
     let repo_desc = "欢迎通过 Star、Issue 和 PR 一起完善这个项目。";
-    let repo_rc = rect(content.left + 16, hero.bottom + 14, content.right - 16, hero.bottom + 146);
+    let repo_desc_h = measure_text_multiline(hdc, repo_desc, content_width, 12, false).clamp(18, 36);
+    let repo_rc = rect(card_left, hero.bottom + 14, card_right, hero.bottom + 144 + repo_desc_h);
     draw_round_rect(hdc, &repo_rc, state.theme.surface, state.theme.border, 10);
     draw_text(
         hdc,
@@ -1186,11 +1215,12 @@ unsafe fn draw_about(state: &mut AppState, hdc: *mut c_void, content: RECT) {
     draw_text_multiline(
         hdc,
         repo_desc,
-        &rect(repo_rc.left + 18, repo_rc.top + 72, repo_rc.right - 18, repo_rc.top + 100),
+        &rect(repo_rc.left + 18, repo_rc.top + 72, repo_rc.right - 18, repo_rc.top + 72 + repo_desc_h),
         state.theme.text_muted,
         12,
     );
-    let open_repo = rect(repo_rc.left + 18, repo_rc.bottom - 46, repo_rc.left + 124, repo_rc.bottom - 14);
+    let repo_btn_top = repo_rc.top + 72 + repo_desc_h + 12;
+    let open_repo = rect(repo_rc.left + 18, repo_btn_top, repo_rc.left + 124, repo_btn_top + 32);
     let copy_repo = rect(open_repo.right + 10, open_repo.top, open_repo.right + 108, open_repo.bottom);
     let issues = rect(copy_repo.right + 10, open_repo.top, copy_repo.right + 108, open_repo.bottom);
     for (rc, label, primary, action) in [
@@ -1217,7 +1247,12 @@ unsafe fn draw_about(state: &mut AppState, hdc: *mut c_void, content: RECT) {
         state.hit_targets.push(HitTarget { rect: rc, action });
     }
 
-    let donate_rc = rect(content.left + 16, repo_rc.bottom + 14, content.right - 16, repo_rc.bottom + 312);
+    let donate_desc =
+        "赞赏码已经内嵌到程序里，右侧会直接显示。你也可以单独打开图片，或者在 README 里查看支持开发说明。";
+    let donate_rc = rect(card_left, repo_rc.bottom + 14, card_right, repo_rc.bottom + 276);
+    let image_rc = rect(donate_rc.right - 224, donate_rc.top + 18, donate_rc.right - 18, donate_rc.top + 242);
+    let donate_text_width = (image_rc.left - donate_rc.left - 36).max(220);
+    let donate_desc_h = measure_text_multiline(hdc, donate_desc, donate_text_width, 12, false).clamp(32, 76);
     draw_round_rect(hdc, &donate_rc, state.theme.surface, state.theme.border, 10);
     draw_text(
         hdc,
@@ -1230,16 +1265,25 @@ unsafe fn draw_about(state: &mut AppState, hdc: *mut c_void, content: RECT) {
     );
     draw_text_multiline(
         hdc,
-        "赞赏码已经内嵌到程序里，右侧会直接显示。你也可以单独打开图片，或者在 README 里查看支持开发说明。",
-        &rect(donate_rc.left + 18, donate_rc.top + 44, donate_rc.right - 260, donate_rc.top + 104),
+        donate_desc,
+        &rect(
+            donate_rc.left + 18,
+            donate_rc.top + 44,
+            donate_rc.left + 18 + donate_text_width,
+            donate_rc.top + 44 + donate_desc_h,
+        ),
         state.theme.text_muted,
         12,
     );
-    let donate_btn = rect(donate_rc.left + 18, donate_rc.top + 118, donate_rc.left + 124, donate_rc.top + 150);
+    let donate_btn = rect(
+        donate_rc.left + 18,
+        donate_rc.top + 44 + donate_desc_h + 18,
+        donate_rc.left + 124,
+        donate_rc.top + 44 + donate_desc_h + 50,
+    );
     draw_round_rect(hdc, &donate_btn, state.theme.accent, state.theme.accent, 8);
     draw_text(hdc, "打开赞赏码", &donate_btn, rgb(255, 255, 255), 12, true, true);
     state.hit_targets.push(HitTarget { rect: donate_btn, action: Action::OpenDonateImage });
-    let image_rc = rect(donate_rc.right - 224, donate_rc.top + 18, donate_rc.right - 18, donate_rc.bottom - 18);
     draw_round_rect(hdc, &image_rc, state.theme.surface_alt, state.theme.border, 10);
     if let Some(path) = ensure_donate_image_path() {
         if !crate::gdiplus::draw_image_file(hdc, &path, image_rc.left + 8, image_rc.top + 8, image_rc.right - 8, image_rc.bottom - 8) {
@@ -1261,14 +1305,15 @@ unsafe fn draw_about(state: &mut AppState, hdc: *mut c_void, content: RECT) {
         );
     }
 
-    let meta_rc = rect(content.left + 16, donate_rc.bottom + 14, content.right - 16, content.bottom - 12);
-    draw_round_rect(hdc, &meta_rc, state.theme.surface_alt, state.theme.border, 10);
     let meta = format!(
         "许可证: MIT\n仓库: {}\n反馈入口: {}\n当前可直接释放约 {}",
         REPO_URL,
         ISSUES_URL,
         format_bytes(estimated_reclaimable_bytes(state))
     );
+    let meta_text_h = measure_text_multiline(hdc, &meta, content_width, 12, false).clamp(48, 96);
+    let meta_rc = rect(card_left, donate_rc.bottom + 14, card_right, donate_rc.bottom + 46 + meta_text_h);
+    draw_round_rect(hdc, &meta_rc, state.theme.surface_alt, state.theme.border, 10);
     draw_text_multiline(
         hdc,
         &meta,
