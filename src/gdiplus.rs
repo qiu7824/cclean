@@ -41,6 +41,16 @@ unsafe extern "system" {
     fn GdipClosePathFigure(path: *mut c_void) -> i32;
     fn GdipFillPath(graphics: *mut c_void, brush: *mut c_void, path: *mut c_void) -> i32;
     fn GdipDrawPath(graphics: *mut c_void, pen: *mut c_void, path: *mut c_void) -> i32;
+    fn GdipLoadImageFromFile(filename: *const u16, image: *mut *mut c_void) -> i32;
+    fn GdipDisposeImage(image: *mut c_void) -> i32;
+    fn GdipDrawImageRectI(
+        graphics: *mut c_void,
+        image: *mut c_void,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) -> i32;
 }
 
 static GDIP_TOKEN: OnceLock<Option<usize>> = OnceLock::new();
@@ -137,6 +147,36 @@ pub unsafe fn draw_round_rect(
     }
 
     let _ = GdipDeletePath(path);
+    let _ = GdipDeleteGraphics(graphics);
+    ok
+}
+
+pub unsafe fn draw_image_file(
+    hdc: *mut c_void,
+    path: &str,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+) -> bool {
+    if ensure_startup().is_none() || right <= left || bottom <= top {
+        return false;
+    }
+    let mut graphics = std::ptr::null_mut();
+    if GdipCreateFromHDC(hdc, &mut graphics) != 0 || graphics.is_null() {
+        return false;
+    }
+
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut image = std::ptr::null_mut();
+    let ok = if GdipLoadImageFromFile(wide.as_ptr(), &mut image) == 0 && !image.is_null() {
+        let draw_ok = GdipDrawImageRectI(graphics, image, left, top, right - left, bottom - top) == 0;
+        let _ = GdipDisposeImage(image);
+        draw_ok
+    } else {
+        false
+    };
+
     let _ = GdipDeleteGraphics(graphics);
     ok
 }

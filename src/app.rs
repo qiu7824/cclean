@@ -42,6 +42,7 @@ const REPO_URL: &str = "https://github.com/qiu7824/cclean";
 const ISSUES_URL: &str = "https://github.com/qiu7824/cclean/issues";
 const DONATE_IMAGE_BYTES: &[u8] = include_bytes!("../docs/images/donate.png");
 const DONATE_IMAGE_FILE_NAME: &str = "cdrive_cleaner_donate.png";
+static DONATE_IMAGE_PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 const WM_SCAN_DONE: u32 = WM_APP + 1;
 const WM_SCAN_PROGRESS: u32 = WM_APP + 2;
 const WM_DUPLICATE_SCAN_DONE: u32 = WM_APP + 3;
@@ -157,6 +158,15 @@ impl QuickAction {
     fn is_primary(self) -> bool {
         matches!(self, QuickAction::DisableHibernate | QuickAction::MovePagefile)
     }
+}
+
+fn ensure_donate_image_path() -> Option<String> {
+    if let Some(path) = DONATE_IMAGE_PATH.get() {
+        return Some(path.clone());
+    }
+    let path = write_embedded_asset(DONATE_IMAGE_FILE_NAME, DONATE_IMAGE_BYTES).ok()?;
+    let _ = DONATE_IMAGE_PATH.set(path.clone());
+    Some(path)
 }
 
 struct HitTarget {
@@ -785,17 +795,15 @@ unsafe fn draw_ui(hwnd: HWND, state: &mut AppState, hdc: *mut c_void, client: RE
         true,
         false,
     );
-    draw_text(
+    draw_text_multiline(
         hdc,
-        "快速清理、应用专项、大文件、残留",
-        &rect(sidebar.left + 18, sidebar.top + 52, sidebar.right - 18, sidebar.top + 72),
+        "快速清理、应用专项、大文件、残留清理",
+        &rect(sidebar.left + 18, sidebar.top + 52, sidebar.right - 18, sidebar.top + 86),
         state.theme.text_muted,
         12,
-        false,
-        false,
     );
 
-    let mut nav_top = sidebar.top + 96;
+    let mut nav_top = sidebar.top + 108;
     for page in Page::all() {
         let rc = rect(sidebar.left + 10, nav_top, sidebar.right - 10, nav_top + 40);
         let active = page == state.page;
@@ -838,23 +846,12 @@ unsafe fn draw_ui(hwnd: HWND, state: &mut AppState, hdc: *mut c_void, client: RE
     }
 
     let reclaim = estimated_reclaimable_bytes(state);
-    draw_text(
+    draw_text_multiline(
         hdc,
-        &format!("可直接释放约 {}", format_bytes(reclaim)),
-        &rect(sidebar.left + 18, sidebar.bottom - 56, sidebar.right - 18, sidebar.bottom - 34),
-        state.theme.text_muted,
-        12,
-        false,
-        false,
-    );
-    draw_text(
-        hdc,
-        "重复文件/微信专清可单独扫描",
-        &rect(sidebar.left + 18, sidebar.bottom - 34, sidebar.right - 18, sidebar.bottom - 16),
+        &format!("可直接释放约 {}\n重复文件、微信专清支持单独扫描", format_bytes(reclaim)),
+        &rect(sidebar.left + 18, sidebar.bottom - 70, sidebar.right - 18, sidebar.bottom - 14),
         state.theme.text_muted,
         10,
-        false,
-        false,
     );
 
     draw_text(
@@ -1135,7 +1132,15 @@ unsafe fn draw_overview(state: &mut AppState, hdc: *mut c_void, content: RECT) {
 }
 
 unsafe fn draw_about(state: &mut AppState, hdc: *mut c_void, content: RECT) {
-    let hero = rect(content.left + 16, content.top + 12, content.right - 16, content.top + 106);
+    let hero_text =
+        "当前聚焦系统清理、应用专项、大文件、重复文件、微信专清和卸载残留处理。默认优先安全项，风险项先给路径和处理建议，再交给你确认。";
+    let hero_text_h = measure_text_multiline(hdc, hero_text, content.right - content.left - 68, 12, false);
+    let hero = rect(
+        content.left + 16,
+        content.top + 12,
+        content.right - 16,
+        content.top + 96 + hero_text_h,
+    );
     draw_round_rect(hdc, &hero, state.theme.surface_alt, state.theme.border, 10);
     draw_text(
         hdc,
@@ -1155,15 +1160,10 @@ unsafe fn draw_about(state: &mut AppState, hdc: *mut c_void, content: RECT) {
         false,
         false,
     );
-    draw_text_multiline(
-        hdc,
-        "当前聚焦系统清理、应用专项、大文件、重复文件、微信专清和卸载残留处理。默认优先安全项，风险项尽量先给路径和处理建议。",
-        &rect(hero.left + 18, hero.top + 70, hero.right - 18, hero.bottom - 16),
-        state.theme.text_muted,
-        12,
-    );
+    draw_text_multiline(hdc, hero_text, &rect(hero.left + 18, hero.top + 70, hero.right - 18, hero.bottom - 16), state.theme.text_muted, 12);
 
-    let repo_rc = rect(content.left + 16, hero.bottom + 14, content.right - 16, hero.bottom + 132);
+    let repo_desc = "欢迎通过 Star、Issue 和 PR 一起完善这个项目。";
+    let repo_rc = rect(content.left + 16, hero.bottom + 14, content.right - 16, hero.bottom + 146);
     draw_round_rect(hdc, &repo_rc, state.theme.surface, state.theme.border, 10);
     draw_text(
         hdc,
@@ -1177,22 +1177,20 @@ unsafe fn draw_about(state: &mut AppState, hdc: *mut c_void, content: RECT) {
     draw_text(
         hdc,
         REPO_URL,
-        &rect(repo_rc.left + 18, repo_rc.top + 42, repo_rc.right - 18, repo_rc.top + 62),
+        &rect(repo_rc.left + 18, repo_rc.top + 42, repo_rc.right - 18, repo_rc.top + 64),
         state.theme.text_muted,
         12,
         false,
         false,
     );
-    draw_text(
+    draw_text_multiline(
         hdc,
-        "欢迎通过 Star、Issue 和 PR 参与完善这个项目。",
-        &rect(repo_rc.left + 18, repo_rc.top + 70, repo_rc.right - 18, repo_rc.top + 90),
+        repo_desc,
+        &rect(repo_rc.left + 18, repo_rc.top + 72, repo_rc.right - 18, repo_rc.top + 100),
         state.theme.text_muted,
         12,
-        false,
-        false,
     );
-    let open_repo = rect(repo_rc.left + 18, repo_rc.bottom - 42, repo_rc.left + 116, repo_rc.bottom - 14);
+    let open_repo = rect(repo_rc.left + 18, repo_rc.bottom - 46, repo_rc.left + 124, repo_rc.bottom - 14);
     let copy_repo = rect(open_repo.right + 10, open_repo.top, open_repo.right + 108, open_repo.bottom);
     let issues = rect(copy_repo.right + 10, open_repo.top, copy_repo.right + 108, open_repo.bottom);
     for (rc, label, primary, action) in [
@@ -1219,7 +1217,7 @@ unsafe fn draw_about(state: &mut AppState, hdc: *mut c_void, content: RECT) {
         state.hit_targets.push(HitTarget { rect: rc, action });
     }
 
-    let donate_rc = rect(content.left + 16, repo_rc.bottom + 14, content.right - 16, repo_rc.bottom + 194);
+    let donate_rc = rect(content.left + 16, repo_rc.bottom + 14, content.right - 16, repo_rc.bottom + 312);
     draw_round_rect(hdc, &donate_rc, state.theme.surface, state.theme.border, 10);
     draw_text(
         hdc,
@@ -1232,15 +1230,36 @@ unsafe fn draw_about(state: &mut AppState, hdc: *mut c_void, content: RECT) {
     );
     draw_text_multiline(
         hdc,
-        "赞赏码已经内嵌到程序里。点击下面按钮会直接导出并打开图片，不依赖外部文件路径；README 里也保留了支持开发说明。",
-        &rect(donate_rc.left + 18, donate_rc.top + 44, donate_rc.right - 18, donate_rc.top + 90),
+        "赞赏码已经内嵌到程序里，右侧会直接显示。你也可以单独打开图片，或者在 README 里查看支持开发说明。",
+        &rect(donate_rc.left + 18, donate_rc.top + 44, donate_rc.right - 260, donate_rc.top + 104),
         state.theme.text_muted,
         12,
     );
-    let donate_btn = rect(donate_rc.left + 18, donate_rc.bottom - 46, donate_rc.left + 124, donate_rc.bottom - 14);
+    let donate_btn = rect(donate_rc.left + 18, donate_rc.top + 118, donate_rc.left + 124, donate_rc.top + 150);
     draw_round_rect(hdc, &donate_btn, state.theme.accent, state.theme.accent, 8);
     draw_text(hdc, "打开赞赏码", &donate_btn, rgb(255, 255, 255), 12, true, true);
     state.hit_targets.push(HitTarget { rect: donate_btn, action: Action::OpenDonateImage });
+    let image_rc = rect(donate_rc.right - 224, donate_rc.top + 18, donate_rc.right - 18, donate_rc.bottom - 18);
+    draw_round_rect(hdc, &image_rc, state.theme.surface_alt, state.theme.border, 10);
+    if let Some(path) = ensure_donate_image_path() {
+        if !crate::gdiplus::draw_image_file(hdc, &path, image_rc.left + 8, image_rc.top + 8, image_rc.right - 8, image_rc.bottom - 8) {
+            draw_text_multiline(
+                hdc,
+                "赞赏码绘制失败。\n可以先点击“打开赞赏码”。",
+                &rect(image_rc.left + 16, image_rc.top + 24, image_rc.right - 16, image_rc.bottom - 24),
+                state.theme.text_muted,
+                12,
+            );
+        }
+    } else {
+        draw_text_multiline(
+            hdc,
+            "赞赏码暂时不可用。\n可以稍后重试。",
+            &rect(image_rc.left + 16, image_rc.top + 24, image_rc.right - 16, image_rc.bottom - 24),
+            state.theme.text_muted,
+            12,
+        );
+    }
 
     let meta_rc = rect(content.left + 16, donate_rc.bottom + 14, content.right - 16, content.bottom - 12);
     draw_round_rect(hdc, &meta_rc, state.theme.surface_alt, state.theme.border, 10);
@@ -2096,12 +2115,13 @@ unsafe fn on_click(hwnd: HWND, state: &mut AppState, x: i32, y: i32) {
             }
         },
         Action::OpenDonateImage => {
-            match write_embedded_asset(DONATE_IMAGE_FILE_NAME, DONATE_IMAGE_BYTES) {
-                Ok(path) => {
+            match ensure_donate_image_path() {
+                Some(path) => {
                     open_path(&path);
                     state.status = "已打开赞赏码图片。".to_string();
                 }
-                Err(err) => {
+                None => {
+                    let err = "赞赏码导出失败。请检查临时目录写入权限。".to_string();
                     state.status = err.clone();
                     show_info(state, "打开赞赏码失败", err);
                 }
