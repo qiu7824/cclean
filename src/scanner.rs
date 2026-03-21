@@ -25,6 +25,8 @@ const DUPLICATE_MAX_GROUPS: usize = 60;
 const DUPLICATE_VERIFY_GROUP_LIMIT: usize = 180;
 const WECHAT_DUPLICATE_MIN_SIZE: u64 = 256 * 1024;
 const WECHAT_DUPLICATE_MAX_GROUPS: usize = 40;
+const WECHAT_DUPLICATE_MAX_FILES_PER_GROUP: usize = 80;
+const WECHAT_DUPLICATE_MAX_HASH_FILES: usize = 1800;
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 const ANALYSIS_CHILD_LIMIT: usize = 4;
 
@@ -720,13 +722,21 @@ where
 
     let group_count = size_groups.len().max(1);
     let mut verified = HashMap::<(u64, String), Vec<PathBuf>>::new();
+    let mut hashed_files = 0usize;
     for (index, (size, paths)) in size_groups.into_iter().enumerate() {
         let stage = 82 + (index as u8 * 2 / group_count as u8);
         emit_progress(progress, stage, format!("微信 MD5 校验: {}/{}", index + 1, group_count));
-        for path in paths {
+        if hashed_files >= WECHAT_DUPLICATE_MAX_HASH_FILES {
+            break;
+        }
+        for path in paths.into_iter().take(WECHAT_DUPLICATE_MAX_FILES_PER_GROUP) {
+            if hashed_files >= WECHAT_DUPLICATE_MAX_HASH_FILES {
+                break;
+            }
             if let Some(hash) = hash_file_md5(&path) {
                 verified.entry((size, hash)).or_default().push(path);
             }
+            hashed_files += 1;
         }
     }
 
@@ -783,6 +793,32 @@ where
 
     items.sort_by(|left, right| right.size_bytes.cmp(&left.size_bytes));
     items.truncate(WECHAT_DUPLICATE_MAX_GROUPS);
+    if hashed_files >= WECHAT_DUPLICATE_MAX_HASH_FILES {
+        items.insert(
+            0,
+            Item {
+                title: "微信目录较大，已启用安全限流".to_string(),
+                subtitle: "本次只校验了一部分重复候选，建议缩小到具体账号或图片/视频子目录".to_string(),
+                target: roots
+                    .first()
+                    .map(|value| value.display().to_string())
+                    .unwrap_or_default(),
+                size_bytes: 0,
+                kind: ItemKind::Hotspot,
+                risk: RiskLevel::Low,
+                can_open: true,
+                can_clean: false,
+                clean_target: CleanTarget::None,
+                action_hint: "建议先选择更具体的微信账号目录，或只选图片、视频等子目录再扫描".to_string(),
+                manual_steps: "处理步骤:\n1. 当前微信目录体量较大，本次已自动限制 MD5 校验量，避免程序卡死或退出。\n2. 建议重新选择更具体的目录，例如某个账号目录下的 FileStorage、Image、Video 等子目录。\n3. 缩小扫描范围后再次执行微信专清。".to_string(),
+                analysis_lines: vec![
+                    format!("已校验文件数: {hashed_files}"),
+                    format!("单组最多校验: {} 个文件", WECHAT_DUPLICATE_MAX_FILES_PER_GROUP),
+                    "目的: 避免超大微信目录导致程序异常退出".to_string(),
+                ],
+            },
+        );
+    }
     items
 }
 
@@ -878,7 +914,7 @@ struct HotspotRule {
     manual_steps: &'static str,
 }
 
-fn hotspot_rules() -> [HotspotRule; 11] {
+fn hotspot_rules() -> [HotspotRule; 12] {
     [
         HotspotRule {
             title: "VALORANT / 无畏时刻目录",
@@ -949,6 +985,16 @@ fn hotspot_rules() -> [HotspotRule; 11] {
             can_clean: false,
             action_hint: "建议先用 QQ 文件管理清理",
             manual_steps: "设置教程:\n1. 打开 QQ 电脑版。\n2. 左下角主菜单进入 设置。\n3. 找到 文件管理；部分版本在 通用设置 > 文件管理。\n4. 修改个人文件夹或接收文件保存位置到 D 盘。\n5. 在 文件管理 或 存储清理里删除旧接收文件、缓存和图片。\n6. 回到本工具重新扫描。",
+        },
+        HotspotRule {
+            title: "剪映本地目录 JianyingPro",
+            subtitle: "草稿、模板、缓存与本地资源",
+            path_pattern: "%LOCALAPPDATA%\\JianyingPro",
+            risk: RiskLevel::High,
+            app_specific: true,
+            can_clean: false,
+            action_hint: "建议按专用搬移逻辑迁移到 D 盘，并用符号链接保留原路径",
+            manual_steps: "处理步骤:\n1. 打开 C:\\Users\\<用户名>\\AppData\\Local\\JianyingPro，先完整备份整个文件夹。\n2. 把备份复制到非系统盘，例如 D:\\Programs\\JianyingPro_backup。\n3. 以管理员身份打开命令提示符。\n4. 依次执行 rmdir /s /q \"C:\\Users\\<用户名>\\AppData\\Local\\JianyingPro\"、rmdir /s /q \"D:\\Programs\\JianyingPro\"、mklink /d \"C:\\Users\\<用户名>\\AppData\\Local\\JianyingPro\" \"D:\\Programs\\JianyingPro\"。\n5. 将最初备份的 JianyingPro 文件夹内容恢复到 D:\\Programs\\JianyingPro。\n6. 启动剪映确认草稿、素材和模板正常后，再删除备份目录。",
         },
         HotspotRule {
             title: "OneDrive 同步目录",
@@ -2119,6 +2165,9 @@ fn app_alias_tokens(value: &str) -> Vec<&'static str> {
     if value.contains("无畏契约") || lower.contains("valorant") || lower.contains("riot") {
         aliases.extend(["valorant", "riot", "aclos"]);
     }
+    if value.contains("剪映") || lower.contains("jianying") || lower.contains("capcut") {
+        aliases.extend(["jianying", "jianyingpro", "capcut"]);
+    }
     if lower.contains("onedrive") {
         aliases.push("onedrive");
     }
@@ -2229,7 +2278,7 @@ struct ResiduePathProfile {
     analysis_notes: Vec<String>,
 }
 
-fn residue_maintenance_rules() -> [ResidueMaintenanceRule; 16] {
+fn residue_maintenance_rules() -> [ResidueMaintenanceRule; 17] {
     [
         ResidueMaintenanceRule {
             name: "WPS / Kingsoft",
@@ -2272,6 +2321,13 @@ fn residue_maintenance_rules() -> [ResidueMaintenanceRule; 16] {
             mode: ResidueRuleMode::ManualOnly,
             hint: "建议先确认录制目录和游戏缓存是否已迁移",
             steps: "如果与 VALORANT 或无畏时刻相关，先在游戏或录制工具中修改保存路径，再处理旧目录。",
+        },
+        ResidueMaintenanceRule {
+            name: "剪映 / CapCut",
+            tokens: &["jianying", "jianyingpro", "capcut"],
+            mode: ResidueRuleMode::ManualOnly,
+            hint: "建议优先按剪映专用搬移逻辑迁移到非系统盘，不要直接删草稿目录",
+            steps: "剪映目录可能包含草稿、模板和缓存。优先备份整个 JianyingPro 目录，迁移到非系统盘后再用符号链接保留原路径。",
         },
         ResidueMaintenanceRule {
             name: "容器/虚拟化",
@@ -2444,6 +2500,40 @@ fn residue_path_profile(
                 "识别软件: TIM".to_string(),
                 "目录用途: 配置、缓存、登录信息".to_string(),
             ],
+        });
+    }
+
+    if lower.ends_with("jianyingpro")
+        || lower.contains("\\jianyingpro\\")
+        || lower.contains("capcut")
+    {
+        let still_installed = matches_any_installed(&["jianying", "jianyingpro", "capcut"], installed_tokens);
+        let subtitle = if still_installed {
+            "草稿、模板、缓存与本地资源"
+        } else {
+            "可能是卸载后保留的草稿、模板与缓存目录"
+        };
+        let hint = if still_installed {
+            "建议按剪映专用搬移逻辑迁移到 D 盘，并用符号链接保留原路径"
+        } else {
+            "如果剪映已卸载且草稿已备份，可人工确认后处理；仍建议先备份"
+        };
+        let mut notes = vec![
+            "识别软件: 剪映 / CapCut".to_string(),
+            "目录用途: 草稿、模板、缓存与本地资源".to_string(),
+            "处理建议: 先完整备份 JianyingPro，再迁移到非系统盘并保留原路径链接".to_string(),
+        ];
+        if !still_installed {
+            notes.push("当前未命中剪映安装记录，目录更像卸载后的本地残留".to_string());
+        }
+        return Some(ResiduePathProfile {
+            title: "剪映本地目录 JianyingPro".to_string(),
+            subtitle: subtitle.to_string(),
+            hint: hint.to_string(),
+            steps: "处理步骤:\n1. 打开 C:\\Users\\<用户名>\\AppData\\Local\\JianyingPro，先完整备份整个文件夹。\n2. 将备份复制到非系统盘，例如 D:\\Programs\\JianyingPro_backup。\n3. 以管理员身份打开命令提示符。\n4. 依次执行 rmdir /s /q \"C:\\Users\\<用户名>\\AppData\\Local\\JianyingPro\"、rmdir /s /q \"D:\\Programs\\JianyingPro\"、mklink /d \"C:\\Users\\<用户名>\\AppData\\Local\\JianyingPro\" \"D:\\Programs\\JianyingPro\"。\n5. 将最初备份的 JianyingPro 文件夹内容恢复到 D:\\Programs\\JianyingPro。\n6. 启动剪映确认草稿、素材和模板正常后，再删除备份目录。".to_string(),
+            can_clean_directly: false,
+            risk: RiskLevel::High,
+            analysis_notes: notes,
         });
     }
 

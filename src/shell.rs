@@ -134,25 +134,29 @@ pub unsafe fn choose_folder(initial: Option<&str>, title: &str) -> Result<Option
         .unwrap_or_default();
     let script = format!(
         "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+         [System.Threading.Thread]::CurrentThread.CurrentUICulture = [System.Globalization.CultureInfo]::GetCultureInfo('zh-CN'); \
+         [System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::GetCultureInfo('zh-CN'); \
          Add-Type -AssemblyName System.Windows.Forms; \
+         [System.Windows.Forms.Application]::EnableVisualStyles(); \
          $dialog = New-Object System.Windows.Forms.FolderBrowserDialog; \
          $dialog.Description = '{title}'; \
          $dialog.UseDescriptionForTitle = $true; \
          {initial_script}\
          if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {{ \
-             Write-Output $dialog.SelectedPath \
+             Write-Output ([System.Uri]::EscapeDataString($dialog.SelectedPath)) \
          }}",
         title = escape_ps_path(title),
         initial_script = initial_script,
     );
+    let script_path = write_temp_powershell_script("choose_folder.ps1", &script)?;
     let output = hidden_command("powershell.exe")
         .args([
             "-NoProfile",
             "-STA",
             "-ExecutionPolicy",
             "Bypass",
-            "-Command",
-            &script,
+            "-File",
+            &script_path,
         ])
         .output()
         .map_err(|err| err.to_string())?;
@@ -163,7 +167,7 @@ pub unsafe fn choose_folder(initial: Option<&str>, title: &str) -> Result<Option
     if selected.is_empty() {
         Ok(None)
     } else {
-        Ok(Some(selected))
+        Ok(Some(percent_decode_utf8(&selected)?))
     }
 }
 
@@ -306,6 +310,95 @@ pub unsafe fn move_desktop_contents() -> Result<String, String> {
     ))
 }
 
+pub unsafe fn migrate_wechat_storage(source: &str) -> Result<(String, String), String> {
+    let source_path = PathBuf::from(source);
+    if source.trim().is_empty() {
+        return Err("请先选择微信存储目录。".to_string());
+    }
+    if !source_path.exists() || !source_path.is_dir() {
+        return Err("当前微信目录不存在，无法迁移。请重新选择目录后再试。".to_string());
+    }
+
+    let source_text = source_path
+        .to_str()
+        .ok_or_else(|| "微信源目录路径编码失败。".to_string())?;
+    if !source_text.to_ascii_lowercase().starts_with("c:\\") {
+        return Err("当前微信目录已经不在 C 盘，无需迁移。".to_string());
+    }
+
+    let Some(target_root) = preferred_data_drive() else {
+        return Err("没有找到可用的非系统盘，无法迁移微信目录。".to_string());
+    };
+
+    let target_base = target_root.join("WeChatData");
+    fs::create_dir_all(&target_base).map_err(|err| err.to_string())?;
+    let folder_name = source_path
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("wechat_storage");
+    let mut target_dir = target_base.join(folder_name);
+    if target_dir.exists() {
+        target_dir = unique_destination(&target_base, folder_name);
+    }
+
+    copy_directory_via_robocopy(&source_path, &target_dir)?;
+    if let Some(path) = target_dir.to_str() {
+        open_path(path);
+    }
+
+    let target_text = target_dir
+        .to_str()
+        .ok_or_else(|| "微信目标目录路径编码失败。".to_string())?
+        .to_string();
+    let message = format!(
+        "已将微信目录复制到:\n{target}\n\n下一步:\n1. 打开微信 > 设置 > 账号与存储。\n2. 在“存储位置”点击“更改”，选择:\n{target}\n3. 等微信切换到新位置后，确认聊天记录、图片、文件正常。\n4. 确认无误后，再清理旧目录:\n{source}\n\n说明:\n- 这次是安全复制，不会直接删除旧目录。\n- 本工具已经把后续扫描目录切换到新位置，你可以回来重新扫描微信专清。",
+        target = target_text,
+        source = source_text,
+    );
+    Ok((target_text, message))
+}
+
+pub unsafe fn prepare_jianying_migration() -> Result<String, String> {
+    let source = env::var("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map_err(|_| "读取剪映本地目录失败。".to_string())?
+        .join("JianyingPro");
+    if !source.exists() {
+        return Err("没有找到 C 盘上的 JianyingPro 目录。请先确认剪映已经安装，并且目录位于 AppData\\Local\\JianyingPro。".to_string());
+    }
+
+    let Some(target_root) = preferred_data_drive() else {
+        return Err("没有找到可用的非系统盘，无法准备剪映迁移目录。".to_string());
+    };
+
+    let programs_dir = target_root.join("Programs");
+    let target_dir = programs_dir.join("JianyingPro");
+    let backup_dir = programs_dir.join("JianyingPro_backup");
+    fs::create_dir_all(&programs_dir).map_err(|err| err.to_string())?;
+    fs::create_dir_all(&backup_dir).map_err(|err| err.to_string())?;
+
+    if let Some(path) = programs_dir.to_str() {
+        open_path(path);
+    }
+
+    let source_text = source
+        .to_str()
+        .ok_or_else(|| "剪映源目录路径编码失败。".to_string())?;
+    let target_text = target_dir
+        .to_str()
+        .ok_or_else(|| "剪映目标目录路径编码失败。".to_string())?;
+    let backup_text = backup_dir
+        .to_str()
+        .ok_or_else(|| "剪映备份目录路径编码失败。".to_string())?;
+
+    Ok(format!(
+        "已准备剪映迁移目录。\n\n源目录:\n{source}\n\n目标目录:\n{target}\n\n建议先把整个 JianyingPro 文件夹复制到备份目录:\n{backup}\n\n随后按下面步骤处理:\n1. 先完整备份 {source} 到 {backup}。\n2. 以管理员身份打开命令提示符。\n3. 依次执行以下命令:\n   rmdir /s /q \"{source}\"\n   rmdir /s /q \"{target}\"\n   mklink /d \"{source}\" \"{target}\"\n4. 将最初备份的 JianyingPro 文件夹内容恢复到:\n   {target}\n5. 启动剪映，确认模板、草稿和素材引用正常后，再删除备份目录。\n\n说明:\n- 本工具默认把备份目录放在 {backup}，避免你把目标目录和备份目录混在一起误删。\n- 这类迁移涉及符号链接和大体积素材，不建议直接一键自动执行删除。",
+        source = source_text,
+        target = target_text,
+        backup = backup_text,
+    ))
+}
+
 fn preferred_data_drive() -> Option<PathBuf> {
     for letter in 'D'..='Z' {
         let root = PathBuf::from(format!("{letter}:\\"));
@@ -354,6 +447,47 @@ fn escape_ps_path(value: &str) -> String {
     value.replace('\'', "''")
 }
 
+fn write_temp_powershell_script(file_name: &str, script: &str) -> Result<String, String> {
+    let output_dir = env::temp_dir().join("cdrive_cleaner");
+    fs::create_dir_all(&output_dir).map_err(|err| err.to_string())?;
+    let path = output_dir.join(file_name);
+    let content = format!("\u{feff}{script}");
+    fs::write(&path, content.as_bytes()).map_err(|err| err.to_string())?;
+    path.to_str()
+        .map(|value| value.to_string())
+        .ok_or_else(|| "临时脚本路径编码失败。".to_string())
+}
+
+fn percent_decode_utf8(value: &str) -> Result<String, String> {
+    let mut bytes = Vec::with_capacity(value.len());
+    let raw = value.as_bytes();
+    let mut index = 0usize;
+    while index < raw.len() {
+        if raw[index] == b'%' {
+            if index + 2 >= raw.len() {
+                return Err("目录选择结果解码失败。".to_string());
+            }
+            let hi = hex_value(raw[index + 1]).ok_or_else(|| "目录选择结果解码失败。".to_string())?;
+            let lo = hex_value(raw[index + 2]).ok_or_else(|| "目录选择结果解码失败。".to_string())?;
+            bytes.push((hi << 4) | lo);
+            index += 3;
+        } else {
+            bytes.push(raw[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(bytes).map_err(|_| "目录选择结果解码失败。".to_string())
+}
+
+fn hex_value(value: u8) -> Option<u8> {
+    match value {
+        b'0'..=b'9' => Some(value - b'0'),
+        b'a'..=b'f' => Some(value - b'a' + 10),
+        b'A'..=b'F' => Some(value - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn move_path_via_powershell(source: &Path, destination: &Path) -> Result<(), String> {
     let source = source
         .to_str()
@@ -380,6 +514,42 @@ fn move_path_via_powershell(source: &Path, destination: &Path) -> Result<(), Str
         Ok(())
     } else {
         Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+    }
+}
+
+fn copy_directory_via_robocopy(source: &Path, destination: &Path) -> Result<(), String> {
+    let source = source
+        .to_str()
+        .ok_or_else(|| "微信源目录路径编码失败。".to_string())?;
+    let destination = destination
+        .to_str()
+        .ok_or_else(|| "微信目标目录路径编码失败。".to_string())?;
+
+    fs::create_dir_all(destination).map_err(|err| err.to_string())?;
+    let output = hidden_command("robocopy.exe")
+        .args([
+            source,
+            destination,
+            "/E",
+            "/R:1",
+            "/W:1",
+            "/NFL",
+            "/NDL",
+            "/NJH",
+            "/NJS",
+            "/NP",
+        ])
+        .output()
+        .map_err(|err| err.to_string())?;
+
+    let code = output.status.code().unwrap_or(16);
+    if code <= 7 {
+        Ok(())
+    } else {
+        Err(command_error(
+            &output,
+            "复制微信目录失败。请先关闭微信后重试，或手动选择更小的子目录进行迁移。",
+        ))
     }
 }
 

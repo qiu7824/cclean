@@ -145,6 +145,28 @@ pub unsafe fn draw_text(
     );
 }
 
+pub unsafe fn draw_text_named(
+    hdc: *mut core::ffi::c_void,
+    text: &str,
+    rc: &RECT,
+    color: u32,
+    size: i32,
+    bold: bool,
+    center: bool,
+    family: &str,
+) {
+    draw_text_ex_named(
+        hdc,
+        text,
+        rc,
+        color,
+        size,
+        bold,
+        (if center { DT_CENTER } else { DT_LEFT }) | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        family,
+    );
+}
+
 pub unsafe fn draw_text_multiline(
     hdc: *mut core::ffi::c_void,
     text: &str,
@@ -163,22 +185,7 @@ pub unsafe fn measure_text_multiline(
     bold: bool,
 ) -> i32 {
     let family = font_family(size, bold);
-    let font = CreateFontW(
-        -size,
-        0,
-        0,
-        0,
-        if bold { FW_SEMIBOLD } else { 400 },
-        0,
-        0,
-        0,
-        1,
-        0,
-        0,
-        5,
-        0,
-        to_wide(family).as_ptr(),
-    );
+    let font = create_font(size, bold, family);
     let font = if font.is_null() {
         GetStockObject(DEFAULT_GUI_FONT)
     } else {
@@ -209,10 +216,38 @@ pub unsafe fn draw_text_ex(
     bold: bool,
     flags: u32,
 ) {
+    draw_text_ex_named(hdc, text, rc, color, size, bold, flags, font_family(size, bold));
+}
+
+pub unsafe fn draw_text_ex_named(
+    hdc: *mut core::ffi::c_void,
+    text: &str,
+    rc: &RECT,
+    color: u32,
+    size: i32,
+    bold: bool,
+    flags: u32,
+    family: &str,
+) {
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, color);
-    let family = font_family(size, bold);
-    let font = CreateFontW(
+    let font = create_font(size, bold, family);
+    let font = if font.is_null() {
+        GetStockObject(DEFAULT_GUI_FONT)
+    } else {
+        font
+    };
+    let old = SelectObject(hdc, font as _);
+    let mut rc2 = *rc;
+    DrawTextW(hdc, to_wide(text).as_ptr(), -1, &mut rc2, flags);
+    SelectObject(hdc, old);
+    if !font.is_null() && font != GetStockObject(DEFAULT_GUI_FONT) {
+        DeleteObject(font as _);
+    }
+}
+
+unsafe fn create_font(size: i32, bold: bool, family: &str) -> *mut core::ffi::c_void {
+    CreateFontW(
         -size,
         0,
         0,
@@ -227,19 +262,7 @@ pub unsafe fn draw_text_ex(
         5,
         0,
         to_wide(family).as_ptr(),
-    );
-    let font = if font.is_null() {
-        GetStockObject(DEFAULT_GUI_FONT)
-    } else {
-        font
-    };
-    let old = SelectObject(hdc, font as _);
-    let mut rc2 = *rc;
-    DrawTextW(hdc, to_wide(text).as_ptr(), -1, &mut rc2, flags);
-    SelectObject(hdc, old);
-    if !font.is_null() && font != GetStockObject(DEFAULT_GUI_FONT) {
-        DeleteObject(font as _);
-    }
+    )
 }
 
 fn font_family(size: i32, bold: bool) -> &'static str {

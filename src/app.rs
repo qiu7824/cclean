@@ -7,10 +7,11 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::{
         CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
         DispatchMessageW, GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, ICON_BIG, ICON_SMALL,
-        IDC_ARROW, LoadCursorW, LoadIconW, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-        SW_SHOWDEFAULT, SendMessageW, SetWindowLongPtrW, ShowWindow, TranslateMessage, WM_APP,
-        WM_CREATE, WM_DESTROY, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT, WM_SETICON,
-        WM_SIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+        IDC_ARROW, KillTimer, LoadCursorW, LoadIconW, MSG, PostMessageW, PostQuitMessage,
+        RegisterClassW, SW_SHOWDEFAULT, SendMessageW, SetTimer, SetWindowLongPtrW, ShowWindow,
+        TranslateMessage, WM_APP, WM_CREATE, WM_DESTROY, WM_LBUTTONUP, WM_MOUSEWHEEL,
+        WM_NCCREATE, WM_PAINT, WM_SETICON, WM_SIZE, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+        WS_VISIBLE,
     },
 };
 
@@ -25,12 +26,13 @@ use crate::scanner::{
 };
 use crate::shell::{
     choose_folder, copy_text, disable_hibernation, move_desktop_contents,
-    move_pagefile_to_preferred_drive, open_parent, open_path, prepare_desktop_migration,
+    migrate_wechat_storage, move_pagefile_to_preferred_drive, open_parent, open_path, prepare_desktop_migration,
+    prepare_jianying_migration,
     write_embedded_asset,
 };
 use crate::ui_base::{
-    contains, draw_round_rect, draw_text, draw_text_multiline, fill_rect_color, format_bytes,
-    measure_text_multiline, rect, rgb, to_wide, Theme,
+    contains, draw_round_rect, draw_text, draw_text_multiline, draw_text_named, fill_rect_color,
+    format_bytes, measure_text_multiline, rect, rgb, to_wide, Theme,
 };
 use crate::win_buffered_paint::{begin_buffered_paint, end_buffered_paint};
 
@@ -49,6 +51,8 @@ const WM_DUPLICATE_SCAN_DONE: u32 = WM_APP + 3;
 const WM_WECHAT_SCAN_DONE: u32 = WM_APP + 4;
 const DEFAULT_WINDOW_WIDTH: i32 = 1280;
 const DEFAULT_WINDOW_HEIGHT: i32 = 1040;
+const SCAN_ANIM_TIMER_ID: usize = 1;
+const SCAN_ANIM_INTERVAL_MS: u32 = 90;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -121,6 +125,8 @@ enum Action {
     Nav(Page),
     Scan,
     ChooseWechatFolder,
+    CleanWechatDuplicates,
+    MigrateWechatDirectory,
     OpenLink(&'static str),
     CopyLink(&'static str),
     OpenDonateImage,
@@ -141,6 +147,7 @@ enum Action {
 enum QuickAction {
     Open(&'static str, &'static str),
     PrepareDesktopMove,
+    PrepareJianyingMove,
     DisableHibernate,
     MovePagefile,
 }
@@ -150,13 +157,14 @@ impl QuickAction {
         match self {
             QuickAction::Open(label, _) => label,
             QuickAction::PrepareDesktopMove => "准备桌面迁移",
+            QuickAction::PrepareJianyingMove => "准备剪映迁移",
             QuickAction::DisableHibernate => "一键关闭休眠",
             QuickAction::MovePagefile => "迁移虚拟内存",
         }
     }
 
     fn is_primary(self) -> bool {
-        matches!(self, QuickAction::DisableHibernate | QuickAction::MovePagefile)
+        matches!(self, QuickAction::PrepareJianyingMove | QuickAction::DisableHibernate | QuickAction::MovePagefile)
     }
 }
 
@@ -167,6 +175,19 @@ fn ensure_donate_image_path() -> Option<String> {
     let path = write_embedded_asset(DONATE_IMAGE_FILE_NAME, DONATE_IMAGE_BYTES).ok()?;
     let _ = DONATE_IMAGE_PATH.set(path.clone());
     Some(path)
+}
+
+fn page_icon_text(page: Page) -> &'static str {
+    match page {
+        Page::Overview => "🏠",
+        Page::System => "🧹",
+        Page::Apps => "📦",
+        Page::Large => "📁",
+        Page::Duplicate => "🔁",
+        Page::Wechat => "💬",
+        Page::Residue => "🗑️",
+        Page::About => "ℹ️",
+    }
 }
 
 struct HitTarget {
@@ -184,6 +205,8 @@ enum DialogAction {
     MoveDesktopFiles,
     CleanResidueFiles,
     CleanSystemSafe,
+    CleanWechatDuplicates,
+    MigrateWechatDirectory { source: String },
     DisableHibernate { page: Page, index: usize, item: Item },
     MovePagefile { page: Page, index: usize, item: Item },
 }
@@ -208,6 +231,7 @@ struct AppState {
     scan_state: ScanState,
     scan_progress: u8,
     scan_message: String,
+    scan_anim_phase: u8,
     snapshot: Snapshot,
     selected: [Option<usize>; 8],
     scroll: [i32; 8],
@@ -227,6 +251,7 @@ impl AppState {
             scan_state: ScanState::Idle,
             scan_progress: 0,
             scan_message: "等待扫描".to_string(),
+            scan_anim_phase: 0,
             snapshot: Snapshot::default(),
             selected: [None, None, None, None, None, None, None, None],
             scroll: [0, 0, 0, 0, 0, 0, 0, 0],
@@ -484,18 +509,30 @@ fn show_confirm(state: &mut AppState, title: &str, body: impl Into<String>, acti
     });
 }
 
+unsafe fn start_scan_animation(hwnd: HWND, state: &mut AppState) {
+    state.scan_anim_phase = 0;
+    let _ = SetTimer(hwnd, SCAN_ANIM_TIMER_ID, SCAN_ANIM_INTERVAL_MS, None);
+}
+
+unsafe fn stop_scan_animation(hwnd: HWND, state: &mut AppState) {
+    state.scan_anim_phase = 0;
+    let _ = KillTimer(hwnd, SCAN_ANIM_TIMER_ID);
+}
+
 unsafe fn begin_cleaning_progress(hwnd: HWND, state: &mut AppState, progress: u8, message: impl Into<String>) {
     state.scan_state = ScanState::Cleaning;
     state.scan_progress = progress.min(100);
     state.scan_message = message.into();
+    start_scan_animation(hwnd, state);
     InvalidateRect(hwnd, std::ptr::null(), 1);
     UpdateWindow(hwnd);
 }
 
-fn finish_cleaning_progress(state: &mut AppState, message: impl Into<String>) {
+unsafe fn finish_cleaning_progress(hwnd: HWND, state: &mut AppState, message: impl Into<String>) {
     state.scan_state = ScanState::Idle;
     state.scan_progress = 100;
     state.scan_message = message.into();
+    stop_scan_animation(hwnd, state);
 }
 
 struct ScanMessage {
@@ -616,6 +653,19 @@ unsafe extern "system" fn window_proc(
             }
             return 0;
         }
+        WM_TIMER => {
+            if wparam == SCAN_ANIM_TIMER_ID {
+                if let Some(state) = get_state_mut(hwnd) {
+                    if matches!(state.scan_state, ScanState::Scanning | ScanState::Cleaning) {
+                        state.scan_anim_phase = state.scan_anim_phase.wrapping_add(1) % 8;
+                        InvalidateRect(hwnd, std::ptr::null(), 1);
+                    } else {
+                        stop_scan_animation(hwnd, state);
+                    }
+                }
+                return 0;
+            }
+        }
         WM_SIZE => {
             InvalidateRect(hwnd, std::ptr::null(), 1);
             return 0;
@@ -640,6 +690,7 @@ unsafe extern "system" fn window_proc(
                         state.scan_state = ScanState::Idle;
                         state.scan_progress = 100;
                         state.scan_message = "扫描完成".to_string();
+                        stop_scan_animation(hwnd, state);
                         let summary = format!(
                             "系统 {} / 应用 {} / 大文件 {} / 重复 {} / 残留 {}",
                             format_bytes(state.snapshot.system_total),
@@ -673,6 +724,7 @@ unsafe extern "system" fn window_proc(
                         state.scan_state = ScanState::Error(err.clone());
                         state.scan_message = err.clone();
                         state.status = err;
+                        stop_scan_animation(hwnd, state);
                     }
                 }
                 InvalidateRect(hwnd, std::ptr::null(), 1);
@@ -689,6 +741,7 @@ unsafe extern "system" fn window_proc(
                         state.scan_state = ScanState::Idle;
                         state.scan_progress = 100;
                         state.scan_message = "重复文件扫描完成".to_string();
+                        stop_scan_animation(hwnd, state);
                         state.selected[Page::Duplicate.index()] = if state.snapshot.duplicate_items.is_empty() {
                             None
                         } else {
@@ -705,6 +758,7 @@ unsafe extern "system" fn window_proc(
                         state.scan_state = ScanState::Error(err.clone());
                         state.scan_message = err.clone();
                         state.status = err;
+                        stop_scan_animation(hwnd, state);
                     }
                 }
                 InvalidateRect(hwnd, std::ptr::null(), 1);
@@ -726,6 +780,7 @@ unsafe extern "system" fn window_proc(
                         state.scan_state = ScanState::Idle;
                         state.scan_progress = 100;
                         state.scan_message = "微信专清扫描完成".to_string();
+                        stop_scan_animation(hwnd, state);
                         state.selected[Page::Wechat.index()] = if state.snapshot.wechat_items.is_empty() {
                             None
                         } else {
@@ -746,6 +801,7 @@ unsafe extern "system" fn window_proc(
                         state.scan_state = ScanState::Error(err.clone());
                         state.scan_message = err.clone();
                         state.status = err;
+                        stop_scan_animation(hwnd, state);
                     }
                 }
                 InvalidateRect(hwnd, std::ptr::null(), 1);
@@ -794,7 +850,7 @@ unsafe fn draw_ui(hwnd: HWND, state: &mut AppState, hdc: *mut c_void, client: RE
     draw_text(
         hdc,
         "C盘清理",
-        &rect(sidebar.left + 18, sidebar.top + 22, sidebar.right - 18, sidebar.top + 50),
+        &rect(sidebar.left + 20, sidebar.top + 20, sidebar.right - 18, sidebar.top + 48),
         state.theme.text,
         22,
         true,
@@ -803,7 +859,7 @@ unsafe fn draw_ui(hwnd: HWND, state: &mut AppState, hdc: *mut c_void, client: RE
     draw_text_multiline(
         hdc,
         "快速清理、应用专项\n大文件、残留清理",
-        &rect(sidebar.left + 18, sidebar.top + 52, sidebar.right - 18, sidebar.top + 88),
+        &rect(sidebar.left + 20, sidebar.top + 48, sidebar.right - 18, sidebar.top + 88),
         state.theme.text_muted,
         11,
     );
@@ -817,10 +873,20 @@ unsafe fn draw_ui(hwnd: HWND, state: &mut AppState, hdc: *mut c_void, client: RE
             let bar = rect(rc.left + 8, rc.top + 7, rc.left + 12, rc.bottom - 7);
             draw_round_rect(hdc, &bar, state.theme.accent, state.theme.accent, 2);
         }
+        draw_text_named(
+            hdc,
+            page_icon_text(page),
+            &rect(rc.left + 16, rc.top - 1, rc.left + 40, rc.bottom),
+            if active { state.theme.accent } else { state.theme.text_muted },
+            15,
+            false,
+            true,
+            "Segoe UI Emoji",
+        );
         draw_text(
             hdc,
             page.label(),
-            &rect(rc.left + 24, rc.top, rc.right - 56, rc.bottom),
+            &rect(rc.left + 46, rc.top, rc.right - 56, rc.bottom),
             if active { state.theme.accent } else { state.theme.text },
             14,
             active,
@@ -971,10 +1037,120 @@ unsafe fn draw_ui(hwnd: HWND, state: &mut AppState, hdc: *mut c_void, client: RE
         );
     }
 
+    if matches!(state.scan_state, ScanState::Scanning | ScanState::Cleaning) {
+        draw_scan_overlay(state, hdc, rect(main.left, main.top, main.right, status_bar.bottom));
+    }
+
     if state.dialog.is_some() {
         draw_dialog(state, hdc, client);
     }
     let _ = hwnd;
+}
+
+fn scan_overlay_title(state: &AppState) -> String {
+    let suffix = ".".repeat((state.scan_anim_phase % 3 + 1) as usize);
+    match state.scan_state {
+        ScanState::Scanning => format!("正在扫描{suffix}"),
+        ScanState::Cleaning => format!("正在处理{suffix}"),
+        _ => String::new(),
+    }
+}
+
+fn scan_overlay_subtitle(state: &AppState) -> String {
+    if state.scan_message.trim().is_empty() {
+        if matches!(state.scan_state, ScanState::Cleaning) {
+            "请稍候，正在执行清理任务。".to_string()
+        } else {
+            "请稍候，正在分析系统与应用目录。".to_string()
+        }
+    } else {
+        state.scan_message.clone()
+    }
+}
+
+unsafe fn draw_scan_overlay(state: &AppState, hdc: *mut c_void, rc: RECT) {
+    fill_rect_color(hdc, &rc, rgb(243, 243, 243));
+
+    let panel = rect(
+        rc.left + ((rc.right - rc.left - 340) / 2),
+        rc.top + ((rc.bottom - rc.top - 196) / 2),
+        rc.left + ((rc.right - rc.left - 340) / 2) + 340,
+        rc.top + ((rc.bottom - rc.top - 196) / 2) + 196,
+    );
+    draw_round_rect(hdc, &panel, state.theme.surface, state.theme.border, 12);
+
+    let spinner_center_x = panel.left + ((panel.right - panel.left) / 2);
+    let spinner_center_y = panel.top + 48;
+    for idx in 0..8 {
+        let phase = (state.scan_anim_phase as usize + 8 - idx) % 8;
+        let color = match phase {
+            0 => state.theme.accent,
+            1 => rgb(76, 143, 212),
+            2 => rgb(120, 169, 220),
+            _ => state.theme.border,
+        };
+        let (dx, dy) = match idx {
+            0 => (0, -18),
+            1 => (13, -13),
+            2 => (18, 0),
+            3 => (13, 13),
+            4 => (0, 18),
+            5 => (-13, 13),
+            6 => (-18, 0),
+            _ => (-13, -13),
+        };
+        let dot = rect(
+            spinner_center_x + dx - 4,
+            spinner_center_y + dy - 4,
+            spinner_center_x + dx + 4,
+            spinner_center_y + dy + 4,
+        );
+        draw_round_rect(hdc, &dot, color, color, 4);
+    }
+
+    let title = scan_overlay_title(state);
+    let subtitle = scan_overlay_subtitle(state);
+    draw_text(
+        hdc,
+        &title,
+        &rect(panel.left + 24, panel.top + 92, panel.right - 24, panel.top + 116),
+        state.theme.text,
+        16,
+        true,
+        true,
+    );
+    draw_text(
+        hdc,
+        &subtitle,
+        &rect(panel.left + 24, panel.top + 122, panel.right - 24, panel.top + 144),
+        state.theme.text_muted,
+        12,
+        false,
+        true,
+    );
+
+    let progress_wrap = rect(panel.left + 40, panel.bottom - 40, panel.right - 40, panel.bottom - 34);
+    draw_round_rect(hdc, &progress_wrap, state.theme.border, state.theme.border, 3);
+    let fill_width = ((progress_wrap.right - progress_wrap.left) as i64 * state.scan_progress as i64 / 100)
+        .clamp(0, (progress_wrap.right - progress_wrap.left) as i64) as i32;
+    if fill_width > 0 {
+        draw_round_rect(
+            hdc,
+            &rect(progress_wrap.left, progress_wrap.top, progress_wrap.left + fill_width, progress_wrap.bottom),
+            state.theme.accent,
+            state.theme.accent,
+            3,
+        );
+    }
+    draw_text(
+        hdc,
+        &format!("{}%", state.scan_progress),
+        &rect(panel.left + 24, panel.bottom - 62, panel.right - 24, panel.bottom - 46),
+        state.theme.accent,
+        11,
+        true,
+        true,
+    );
 }
 
 unsafe fn draw_overview(state: &mut AppState, hdc: *mut c_void, content: RECT) {
@@ -1345,6 +1521,15 @@ fn cleanable_residue_count(state: &AppState) -> usize {
         .count()
 }
 
+fn cleanable_wechat_count(state: &AppState) -> usize {
+    state
+        .snapshot
+        .wechat_items
+        .iter()
+        .filter(|item| item.can_clean)
+        .count()
+}
+
 fn cleanable_residue_total(state: &AppState) -> u64 {
     state
         .snapshot
@@ -1364,6 +1549,21 @@ fn estimated_reclaimable_bytes(state: &AppState) -> u64 {
         .map(|item| item.size_bytes)
         .sum::<u64>();
     system + cleanable_residue_total(state) + state.snapshot.duplicate_total + state.snapshot.wechat_total
+}
+
+fn collect_wechat_recycle_paths(state: &AppState) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut paths = Vec::new();
+    for item in &state.snapshot.wechat_items {
+        if let CleanTarget::RecycleSet(values) = &item.clean_target {
+            for value in values {
+                if seen.insert(value.to_ascii_lowercase()) {
+                    paths.push(value.clone());
+                }
+            }
+        }
+    }
+    paths
 }
 
 fn is_busy_state(state: &ScanState) -> bool {
@@ -1520,7 +1720,7 @@ unsafe fn draw_list_page(state: &mut AppState, hdc: *mut c_void, content: RECT) 
             }
         }
         Page::Wechat => {
-            let banner = rect(content.left + 16, top, content.right - 16, top + 76);
+            let banner = rect(content.left + 16, top, content.right - 16, top + 92);
             draw_round_rect(hdc, &banner, state.theme.accent_soft, state.theme.border, 10);
             let roots = state.active_wechat_roots();
             let guide = if roots.is_empty() {
@@ -1534,15 +1734,36 @@ unsafe fn draw_list_page(state: &mut AppState, hdc: *mut c_void, content: RECT) 
             draw_text_multiline(
                 hdc,
                 &guide,
-                &rect(banner.left + 14, banner.top + 10, banner.right - 154, banner.bottom - 10),
+                &rect(banner.left + 14, banner.top + 10, banner.right - 154, banner.top + 54),
                 state.theme.text_muted,
                 12,
             );
-            let choose_btn = rect(banner.right - 130, banner.top + 18, banner.right - 14, banner.top + 50);
+            let choose_btn = rect(banner.right - 130, banner.top + 14, banner.right - 14, banner.top + 46);
             draw_round_rect(hdc, &choose_btn, state.theme.surface, state.theme.border, 8);
             draw_text(hdc, "手动选择目录", &choose_btn, state.theme.text, 12, true, true);
             if !is_busy_state(&state.scan_state) {
                 state.hit_targets.push(HitTarget { rect: choose_btn, action: Action::ChooseWechatFolder });
+            }
+            let migrate_btn = rect(banner.right - 130, banner.top + 50, banner.right - 14, banner.top + 82);
+            let can_migrate = !roots.is_empty();
+            draw_round_rect(
+                hdc,
+                &migrate_btn,
+                if can_migrate { state.theme.accent } else { state.theme.surface },
+                if can_migrate { state.theme.accent } else { state.theme.border },
+                8,
+            );
+            draw_text(
+                hdc,
+                "一键迁移目录",
+                &migrate_btn,
+                if can_migrate { rgb(255, 255, 255) } else { state.theme.text_muted },
+                12,
+                true,
+                true,
+            );
+            if can_migrate && !is_busy_state(&state.scan_state) {
+                state.hit_targets.push(HitTarget { rect: migrate_btn, action: Action::MigrateWechatDirectory });
             }
             top = banner.bottom + 12;
         }
@@ -1863,7 +2084,7 @@ unsafe fn draw_detail(state: &mut AppState, hdc: *mut c_void, rc: RECT) {
     }
 
     if state.page == Page::Wechat {
-        let summary_rc = rect(rc.left + 18, rc.top + 52, rc.right - 18, rc.top + 206);
+        let summary_rc = rect(rc.left + 18, rc.top + 52, rc.right - 18, rc.top + 244);
         draw_round_rect(hdc, &summary_rc, state.theme.surface, state.theme.border, 12);
         let storage_text = if state.snapshot.wechat_storage_paths.is_empty() {
             "未自动识别".to_string()
@@ -1889,11 +2110,56 @@ unsafe fn draw_detail(state: &mut AppState, hdc: *mut c_void, rc: RECT) {
                 summary_rc.left + 16,
                 summary_rc.top + 16,
                 summary_rc.right - 16,
-                summary_rc.bottom - 16,
+                summary_rc.bottom - 74,
             ),
             state.theme.text_muted,
             13,
         );
+        let clean_count = cleanable_wechat_count(state);
+        let has_root = !state.active_wechat_roots().is_empty();
+        let button_top = summary_rc.bottom - 48;
+        let button_gap = 10;
+        let button_w = ((summary_rc.right - summary_rc.left - 32) - button_gap) / 2;
+        let clean_btn = rect(summary_rc.left + 16, button_top, summary_rc.left + 16 + button_w, button_top + 32);
+        let migrate_btn = rect(clean_btn.right + button_gap, button_top, clean_btn.right + button_gap + button_w, button_top + 32);
+        draw_round_rect(
+            hdc,
+            &clean_btn,
+            if clean_count > 0 { rgb(59, 109, 17) } else { state.theme.surface_alt },
+            if clean_count > 0 { rgb(59, 109, 17) } else { state.theme.surface_alt },
+            10,
+        );
+        draw_text(
+            hdc,
+            &format!("一键清理微信重复 ({clean_count})"),
+            &clean_btn,
+            if clean_count > 0 { rgb(255, 255, 255) } else { state.theme.text_muted },
+            12,
+            true,
+            true,
+        );
+        draw_round_rect(
+            hdc,
+            &migrate_btn,
+            if has_root { state.theme.accent } else { state.theme.surface_alt },
+            if has_root { state.theme.accent } else { state.theme.surface_alt },
+            10,
+        );
+        draw_text(
+            hdc,
+            "一键迁移微信目录",
+            &migrate_btn,
+            if has_root { rgb(255, 255, 255) } else { state.theme.text_muted },
+            12,
+            true,
+            true,
+        );
+        if clean_count > 0 && !is_busy_state(&state.scan_state) {
+            state.hit_targets.push(HitTarget { rect: clean_btn, action: Action::CleanWechatDuplicates });
+        }
+        if has_root && !is_busy_state(&state.scan_state) {
+            state.hit_targets.push(HitTarget { rect: migrate_btn, action: Action::MigrateWechatDirectory });
+        }
         section_top = summary_rc.bottom + 16;
     }
 
@@ -2195,6 +2461,37 @@ unsafe fn on_click(hwnd: HWND, state: &mut AppState, x: i32, y: i32) {
                 }
             }
         }
+        Action::CleanWechatDuplicates => {
+            let cleanable_paths = collect_wechat_recycle_paths(state);
+            if cleanable_paths.is_empty() {
+                state.status = "当前没有可一键清理的微信重复文件。".to_string();
+            } else {
+                show_confirm(
+                    state,
+                    "确认批量清理微信重复",
+                    format!(
+                        "确定要把 {} 个微信重复文件副本移入回收站吗？\n系统会保留每组里最近修改的 1 个文件。",
+                        cleanable_paths.len()
+                    ),
+                    DialogAction::CleanWechatDuplicates,
+                );
+            }
+        }
+        Action::MigrateWechatDirectory => {
+            let Some(source) = state.active_wechat_roots().first().cloned() else {
+                state.status = "请先手动选择微信目录，再执行迁移。".to_string();
+                InvalidateRect(hwnd, std::ptr::null(), 1);
+                return;
+            };
+            show_confirm(
+                state,
+                "确认迁移微信目录",
+                format!(
+                    "将把当前选中的微信目录复制到非系统盘的 WeChatData 目录，并把本工具后续扫描目录切到新位置。\n\n当前目录:\n{source}\n\n旧目录不会被自动删除，迁移后仍需你在微信“设置 > 账号与存储 > 存储位置”里切到新目录。\n是否继续？"
+                ),
+                DialogAction::MigrateWechatDirectory { source },
+            );
+        }
         Action::Select(idx) => {
             let slot = &mut state.selected[state.page.index()];
             *slot = if *slot == Some(idx) { None } else { Some(idx) };
@@ -2232,6 +2529,16 @@ unsafe fn on_click(hwnd: HWND, state: &mut AppState, x: i32, y: i32) {
                                 "桌面迁移已准备",
                                 "已创建非系统盘迁移目录并生成桌面快捷方式。\n下一步请在“桌面 > 属性 > 位置 > 移动”中选择刚创建的文件夹，再确认迁移。",
                             );
+                        }
+                        Err(err) => {
+                            state.status = err.clone();
+                            show_info(state, "操作失败", err);
+                        }
+                    },
+                    QuickAction::PrepareJianyingMove => match prepare_jianying_migration() {
+                        Ok(msg) => {
+                            state.status = "已准备剪映迁移目录。".to_string();
+                            show_info(state, "剪映迁移已准备", msg);
                         }
                         Err(err) => {
                             state.status = err.clone();
@@ -2357,13 +2664,14 @@ unsafe fn execute_dialog_confirm(hwnd: HWND, state: &mut AppState) {
             Ok(msg) => {
                 apply_single_item_refresh(state, page, index, &item);
                 state.after_scan_note = None;
-                finish_cleaning_progress(state, "清理完成");
+                finish_cleaning_progress(hwnd, state, "清理完成");
                 state.status = format!("{msg}，已重新检查当前项。");
             }
             Err(err) => {
                 state.scan_state = ScanState::Error(err.clone());
                 state.scan_progress = 0;
                 state.status = err.clone();
+                stop_scan_animation(hwnd, state);
                 show_info(state, "清理失败", err);
             }
         }
@@ -2372,7 +2680,7 @@ unsafe fn execute_dialog_confirm(hwnd: HWND, state: &mut AppState) {
             begin_cleaning_progress(hwnd, state, 20, "正在搬移桌面文件...");
             match move_desktop_contents() {
             Ok(msg) => {
-                finish_cleaning_progress(state, "桌面搬移完成");
+            finish_cleaning_progress(hwnd, state, "桌面搬移完成");
                 state.status = msg;
                 if let Some(target) = state.selected_item().map(|item| item.target.clone()) {
                     refresh_matching_targets(state, &[target]);
@@ -2387,6 +2695,7 @@ unsafe fn execute_dialog_confirm(hwnd: HWND, state: &mut AppState) {
                 state.scan_state = ScanState::Error(err.clone());
                 state.scan_progress = 0;
                 state.status = err.clone();
+                stop_scan_animation(hwnd, state);
                 show_info(state, "搬移失败", err);
             }
         }
@@ -2415,7 +2724,7 @@ unsafe fn execute_dialog_confirm(hwnd: HWND, state: &mut AppState) {
                 }
             }
             state.after_scan_note = Some(format!("已处理 {success} 个升级残留文件"));
-            finish_cleaning_progress(state, "升级残留清理完成");
+            finish_cleaning_progress(hwnd, state, "升级残留清理完成");
             state.status = if logs.is_empty() {
                 "已执行升级残留文件清理，已刷新残留文件结果。".to_string()
             } else {
@@ -2423,6 +2732,34 @@ unsafe fn execute_dialog_confirm(hwnd: HWND, state: &mut AppState) {
             };
             refresh_page_matching(state, Page::Residue, |item| matches!(item.kind, ItemKind::ResidueFile));
             recompute_snapshot(&mut state.snapshot);
+        }
+        DialogAction::CleanWechatDuplicates => {
+            let paths = collect_wechat_recycle_paths(state);
+            let total = paths.len().max(1);
+            let target = CleanTarget::RecycleSet(paths);
+            begin_cleaning_progress(hwnd, state, 8, "准备清理微信重复文件...");
+            match clean_target(&target) {
+                Ok(msg) => {
+                    begin_cleaning_progress(hwnd, state, 92, format!("清理微信重复文件 {total} 项"));
+                    refresh_page_matching(state, Page::Wechat, |_| true);
+                    recompute_snapshot(&mut state.snapshot);
+                    state.after_scan_note = Some("已批量清理微信重复副本".to_string());
+                    finish_cleaning_progress(hwnd, state, "微信重复清理完成");
+                    state.status = format!("{msg}，已刷新微信专清结果。");
+                    state.selected[Page::Wechat.index()] = if state.snapshot.wechat_items.is_empty() {
+                        None
+                    } else {
+                        Some(0)
+                    };
+                }
+                Err(err) => {
+                    state.scan_state = ScanState::Error(err.clone());
+                    state.scan_progress = 0;
+                    state.status = err.clone();
+                    stop_scan_animation(hwnd, state);
+                    show_info(state, "清理失败", err);
+                }
+            }
         }
         DialogAction::CleanSystemSafe => {
             let cleanable = state
@@ -2448,7 +2785,7 @@ unsafe fn execute_dialog_confirm(hwnd: HWND, state: &mut AppState) {
                 }
             }
             state.after_scan_note = Some(format!("已处理 {success} 项系统安全项"));
-            finish_cleaning_progress(state, "系统清理完成");
+            finish_cleaning_progress(hwnd, state, "系统清理完成");
             state.status = if logs.is_empty() {
                 "已执行系统安全项清理，已刷新系统项。".to_string()
             } else {
@@ -2457,12 +2794,37 @@ unsafe fn execute_dialog_confirm(hwnd: HWND, state: &mut AppState) {
             refresh_page_matching(state, Page::System, |_| true);
             recompute_snapshot(&mut state.snapshot);
         }
+        DialogAction::MigrateWechatDirectory { source } => {
+            begin_cleaning_progress(hwnd, state, 16, "正在迁移微信目录...");
+            match migrate_wechat_storage(&source) {
+                Ok((target, msg)) => {
+                    state.wechat_manual_roots = vec![target.clone()];
+                    state.snapshot.wechat_storage_paths = vec![target.clone()];
+                    state.snapshot.wechat_items.clear();
+                    state.snapshot.wechat_total = 0;
+                    state.snapshot.wechat_group_count = 0;
+                    state.snapshot.wechat_scanned = false;
+                    state.selected[Page::Wechat.index()] = None;
+                    recompute_snapshot(&mut state.snapshot);
+                    finish_cleaning_progress(hwnd, state, "微信目录迁移完成");
+                    state.status = format!("微信目录已复制到新位置: {target}");
+                    show_info(state, "微信目录已迁移", msg);
+                }
+                Err(err) => {
+                    state.scan_state = ScanState::Error(err.clone());
+                    state.scan_progress = 0;
+                    state.status = err.clone();
+                    stop_scan_animation(hwnd, state);
+                    show_info(state, "迁移失败", err);
+                }
+            }
+        }
         DialogAction::DisableHibernate { page, index, item } => {
             begin_cleaning_progress(hwnd, state, 24, "正在关闭休眠...");
             match disable_hibernation() {
             Ok(msg) => {
                 apply_single_item_refresh(state, page, index, &item);
-                finish_cleaning_progress(state, "休眠关闭完成");
+            finish_cleaning_progress(hwnd, state, "休眠关闭完成");
                 state.status = msg.clone();
                 show_info(state, "休眠已关闭", msg);
             }
@@ -2470,6 +2832,7 @@ unsafe fn execute_dialog_confirm(hwnd: HWND, state: &mut AppState) {
                 state.scan_state = ScanState::Error(err.clone());
                 state.scan_progress = 0;
                 state.status = err.clone();
+                stop_scan_animation(hwnd, state);
                 show_info(state, "操作失败", err);
             }
         }
@@ -2479,7 +2842,7 @@ unsafe fn execute_dialog_confirm(hwnd: HWND, state: &mut AppState) {
             match move_pagefile_to_preferred_drive() {
             Ok(msg) => {
                 apply_single_item_refresh(state, page, index, &item);
-                finish_cleaning_progress(state, "虚拟内存调整完成");
+            finish_cleaning_progress(hwnd, state, "虚拟内存调整完成");
                 state.status = msg.clone();
                 show_info(
                     state,
@@ -2491,6 +2854,7 @@ unsafe fn execute_dialog_confirm(hwnd: HWND, state: &mut AppState) {
                 state.scan_state = ScanState::Error(err.clone());
                 state.scan_progress = 0;
                 state.status = err.clone();
+                stop_scan_animation(hwnd, state);
                 show_info(state, "操作失败", err);
             }
         }
@@ -2559,6 +2923,7 @@ unsafe fn begin_scan(hwnd: HWND) {
         if state.after_scan_note.is_none() {
             state.status = "正在扫描系统项、大文件和残留候选...".to_string();
         }
+        start_scan_animation(hwnd, state);
         InvalidateRect(hwnd, std::ptr::null(), 1);
     }
 
@@ -2594,6 +2959,7 @@ unsafe fn begin_wechat_scan(hwnd: HWND) {
         } else {
             "正在扫描微信重复文件...".to_string()
         };
+        start_scan_animation(hwnd, state);
         InvalidateRect(hwnd, std::ptr::null(), 1);
         roots
     } else {
@@ -2605,6 +2971,7 @@ unsafe fn begin_wechat_scan(hwnd: HWND) {
             state.scan_state = ScanState::Idle;
             state.scan_progress = 0;
             state.scan_message = "等待扫描".to_string();
+            stop_scan_animation(hwnd, state);
         }
         return;
     }
@@ -2613,9 +2980,14 @@ unsafe fn begin_wechat_scan(hwnd: HWND) {
     std::thread::spawn(move || {
         let hwnd = hwnd_value as HWND;
         let payload = Box::new(WechatScanMessage {
-            result: crate::scanner::scan_wechat_duplicates_at_roots_with_progress(roots, |progress, message| {
-                let progress_payload = Box::new(ScanProgressMessage { progress, message });
-                let _ = PostMessageW(hwnd, WM_SCAN_PROGRESS, 0, Box::into_raw(progress_payload) as isize);
+            result: std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::scanner::scan_wechat_duplicates_at_roots_with_progress(roots, |progress, message| {
+                    let progress_payload = Box::new(ScanProgressMessage { progress, message });
+                    let _ = PostMessageW(hwnd, WM_SCAN_PROGRESS, 0, Box::into_raw(progress_payload) as isize);
+                })
+            }))
+            .unwrap_or_else(|_| {
+                Err("微信专清扫描发生异常，已安全中止。建议重新选择更具体的账号目录，或只扫描图片、视频等子目录。".to_string())
             }),
         });
         let _ = PostMessageW(hwnd, WM_WECHAT_SCAN_DONE, 0, Box::into_raw(payload) as isize);
@@ -2631,6 +3003,7 @@ unsafe fn begin_duplicate_scan(hwnd: HWND) {
         state.scan_progress = 2;
         state.scan_message = "准备扫描重复文件...".to_string();
         state.status = "正在扫描重复文件...".to_string();
+        start_scan_animation(hwnd, state);
         InvalidateRect(hwnd, std::ptr::null(), 1);
     }
 
@@ -2724,6 +3097,7 @@ fn quick_actions_for(item: &Item) -> Vec<QuickAction> {
             QuickAction::MovePagefile,
             QuickAction::Open("打开高级系统设置", "SystemPropertiesAdvanced.exe"),
         ],
+        "剪映本地目录 JianyingPro" => vec![QuickAction::PrepareJianyingMove],
         "旧版系统目录 Windows.old" => vec![QuickAction::Open("打开磁盘清理", "cleanmgr.exe")],
         "存储感知" => vec![QuickAction::Open("打开存储设置", "ms-settings:storagesense")],
         "新内容默认保存位置" => vec![QuickAction::Open("打开保存位置", "ms-settings:savelocations")],
